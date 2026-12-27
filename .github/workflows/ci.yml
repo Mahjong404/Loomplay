@@ -60,9 +60,13 @@ jobs:
           $crates = @("loom-player-core", "loom-mpv")
           foreach ($c in $crates) {
             if (Test-Path -LiteralPath "crates/$c/Cargo.toml") {
-              $tree = cargo tree --locked -p $c 2>&1 | Out-String
-              if ($tree -match '\bgpui\b') {
-                Write-Error "INV-01 violation: $c depends on gpui!"
+              $tree = (cargo tree --quiet --prefix none --locked -p $c) | Out-String
+              if ($LASTEXITCODE -ne 0) {
+                Write-Error "cargo tree failed for $c"
+                exit 1
+              }
+              if ($tree -match '(?m)^gpui(\s|_|-)') {
+                Write-Error "INV-01 violation: $c depends on gpui!`n$tree"
                 exit 1
               }
             }

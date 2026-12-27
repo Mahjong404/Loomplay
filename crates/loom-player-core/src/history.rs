@@ -1,6 +1,7 @@
 //! Playback history persistence schema (`history.json`) and unified skip/completion rules.
 
 use crate::presets::UpscalerPreset;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -51,6 +52,27 @@ pub fn path_hash_hex(path: &Path) -> String {
 }
 
 impl HistoryStore {
+    pub fn load_or_default(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("Reading history from {}", path.display()))?;
+        serde_json::from_str(&raw)
+            .with_context(|| format!("Parsing history JSON from {}", path.display()))
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let payload = serde_json::to_string_pretty(self)?;
+        std::fs::write(&tmp, payload)?;
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("Atomically replacing {}", path.display()))
+    }
+
     /// Returns the most recently played unfinished (`completed == false`) record
     /// whose original path still exists on disk.
     pub fn latest_continue_watching<F>(&self, path_exists: F) -> Option<&HistoryEntry>
