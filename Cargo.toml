@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/loom-player-core",
     "crates/loom-mpv",
+    "crates/loom-player-ui",
 ]
 
 [workspace.package]
