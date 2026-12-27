@@ -14,6 +14,8 @@ loom-mpv = { path = "../../crates/loom-mpv" }
 loom-player-core = { path = "../../crates/loom-player-core" }
 loom-player-ui = { path = "../../crates/loom-player-ui" }
 raw-window-handle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 windows.workspace = true
 
 [lints]

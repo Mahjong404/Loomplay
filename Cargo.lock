@@ -1539,6 +1539,8 @@ dependencies = [
  "loom-player-core",
  "loom-player-ui",
  "raw-window-handle",
+ "serde",
+ "serde_json",
  "windows 0.62.2",
 ]
 

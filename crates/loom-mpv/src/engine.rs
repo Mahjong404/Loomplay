@@ -1,5 +1,6 @@
 //! Dedicated `libmpv` D3D11 `gpu-next` playback & render engine with Condvar-driven
-//! producer thread, `gpu-shader-cache-dir`, and post-`Present()` `report_swap()`.
+//! producer thread, `gpu-shader-cache-dir`, dynamic resize, full `Device Lost` recovery,
+//! and post-`Present()` `report_swap()`.
 
 use crate::dxgi::{
     AdapterInfo, KeyedMutexAcquire, acquire_keyed_mutex_strict, create_d3d11_on_adapter,
@@ -9,18 +10,34 @@ use crate::mailbox::{MailboxStats, VideoMailbox};
 use crate::mpv_ffi::{MPV_RENDER_RENDERER_GPU_NEXT, MpvApi, MpvHandle, MpvRenderContext};
 use anyhow::{Context, Result};
 use loom_player_core::presets::{HdrToneMappingPreset, InterpolationPreset, UpscalerPreset};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
 use windows::core::Interface;
 
+enum RenderCommand {
+    Resize {
+        consumer_dev: ID3D11Device,
+        width: u32,
+        height: u32,
+    },
+    RecoverDevice {
+        consumer_dev: ID3D11Device,
+    },
+}
+
+// SAFETY: `ID3D11Device` is thread-safe (COM free-threaded agile device object in D3D11).
+unsafe impl Send for RenderCommand {}
+
 struct RenderSignal {
     pending: Mutex<bool>,
+    commands: Mutex<VecDeque<RenderCommand>>,
     cvar: Condvar,
 }
 
@@ -28,6 +45,7 @@ impl RenderSignal {
     fn new() -> Self {
         Self {
             pending: Mutex::new(true),
+            commands: Mutex::new(VecDeque::new()),
             cvar: Condvar::new(),
         }
     }
@@ -36,6 +54,15 @@ impl RenderSignal {
         let mut p = self.pending.lock().unwrap();
         *p = true;
         self.cvar.notify_one();
+    }
+
+    fn push_command(&self, cmd: RenderCommand) {
+        self.commands.lock().unwrap().push_back(cmd);
+        self.notify();
+    }
+
+    fn pop_command(&self) -> Option<RenderCommand> {
+        self.commands.lock().unwrap().pop_front()
     }
 }
 
@@ -52,6 +79,7 @@ pub struct MpvEngineConfig {
     pub adapter_luid: (u32, i32),
     pub hwdec: String,
     pub audio_enabled: bool,
+    pub shader_cache_enabled: bool,
     pub log_file: Option<PathBuf>,
 }
 
@@ -59,11 +87,12 @@ pub struct MpvEngine {
     api: Arc<MpvApi>,
     mpv: Arc<MpvHandle>,
     adapter_info: AdapterInfo,
-    mpv_dev: ID3D11Device,
     mailbox: Arc<VideoMailbox>,
     signal: Arc<RenderSignal>,
     swap_pending: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    recoveries_completed: Arc<AtomicU64>,
+    resizes_completed: Arc<AtomicU64>,
     frame_rx: async_channel::Receiver<()>,
     frame_tx: async_channel::Sender<()>,
     render_thread: Mutex<Option<JoinHandle<()>>>,
@@ -93,8 +122,12 @@ impl MpvEngine {
         mpv.set_option_string("vo", "libmpv")?;
         mpv.set_option_string("hwdec", &config.hwdec)?;
         mpv.set_option_string("target-colorspace-hint", "no")?;
-        mpv.set_option_string("gpu-shader-cache", "yes")?;
-        mpv.set_option_string("gpu-shader-cache-dir", &shader_cache_dir.to_string_lossy())?;
+        if config.shader_cache_enabled {
+            mpv.set_option_string("gpu-shader-cache", "yes")?;
+            mpv.set_option_string("gpu-shader-cache-dir", &shader_cache_dir.to_string_lossy())?;
+        } else {
+            mpv.set_option_string("gpu-shader-cache", "no")?;
+        }
         if !config.audio_enabled {
             mpv.set_option_string("audio", "no")?;
         }
@@ -116,29 +149,40 @@ impl MpvEngine {
         let signal = Arc::new(RenderSignal::new());
         let swap_pending = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let recoveries_completed = Arc::new(AtomicU64::new(0));
+        let resizes_completed = Arc::new(AtomicU64::new(0));
         let (frame_tx, frame_rx) = async_channel::bounded::<()>(1);
 
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
         let render_thread = spawn_render_thread(
             api.clone(),
             mpv.clone(),
-            mpv_dev.clone(),
+            config.adapter_luid,
+            mpv_dev,
             mpv_ctx,
             mailbox.clone(),
             signal.clone(),
             swap_pending.clone(),
             stop_flag.clone(),
+            recoveries_completed.clone(),
+            resizes_completed.clone(),
             frame_tx.clone(),
+            ready_tx,
         )?;
+        ready_rx
+            .recv()
+            .context("mpv render thread exited before creating render context")??;
 
         Ok(Self {
             api,
             mpv,
             adapter_info,
-            mpv_dev,
             mailbox,
             signal,
             swap_pending,
             stop_flag,
+            recoveries_completed,
+            resizes_completed,
             frame_rx,
             frame_tx,
             render_thread: Mutex::new(Some(render_thread)),
@@ -168,8 +212,22 @@ impl MpvEngine {
         self.mpv.command(&["loadfile", &path.to_string_lossy()])
     }
 
+    pub fn set_loop_file(&self, infinite: bool) -> Result<()> {
+        self.mpv
+            .set_property_string("loop-file", if infinite { "inf" } else { "no" })
+    }
+
     pub fn toggle_pause(&self) -> Result<()> {
         self.mpv.command(&["cycle", "pause"])
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<()> {
+        self.mpv
+            .set_property_string("pause", if paused { "yes" } else { "no" })
+    }
+
+    pub fn toggle_mute(&self) -> Result<()> {
+        self.mpv.command(&["cycle", "mute"])
     }
 
     pub fn seek_relative(&self, secs: f64) -> Result<()> {
@@ -214,18 +272,31 @@ impl MpvEngine {
         self.mpv.screenshot_to_file(path, include_subtitles)
     }
 
-    pub fn resize_mailbox(
-        &self,
-        consumer_dev: &ID3D11Device,
-        w: u32,
-        h: u32,
-        drop_old_immediately: bool,
-    ) -> Result<u64> {
-        let gen_id =
-            self.mailbox
-                .rebuild(&self.mpv_dev, consumer_dev, w, h, drop_old_immediately)?;
-        self.signal.notify();
-        Ok(gen_id)
+    /// Queues a non-blocking resize of the 3-slot mailbox on the render thread.
+    /// Keeps the previous generation's `Displayed` slot visible until the first new-size frame
+    /// publishes, and forces an immediate render even when playback is paused.
+    pub fn request_resize(&self, consumer_dev: ID3D11Device, width: u32, height: u32) {
+        self.signal.push_command(RenderCommand::Resize {
+            consumer_dev,
+            width: width.max(2),
+            height: height.max(2),
+        });
+    }
+
+    /// Triggers full producer-side `Device Lost` recovery on the render thread:
+    /// tears down old `MpvRenderContext`, recreates producer `ID3D11Device` on the matching LUID,
+    /// rebuilds the 3-slot mailbox against the new `consumer_dev`, and resumes rendering.
+    pub fn recover_device_lost(&self, consumer_dev: ID3D11Device) {
+        self.signal
+            .push_command(RenderCommand::RecoverDevice { consumer_dev });
+    }
+
+    pub fn recoveries_completed(&self) -> u64 {
+        self.recoveries_completed.load(Ordering::Acquire)
+    }
+
+    pub fn resizes_completed(&self) -> u64 {
+        self.resizes_completed.load(Ordering::Acquire)
     }
 
     pub fn playback_time(&self) -> Option<f64> {
@@ -236,8 +307,32 @@ impl MpvEngine {
         self.mpv.get_property_f64("duration")
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.mpv
+            .get_property_string("pause")
+            .is_some_and(|v| v == "yes")
+    }
+
     pub fn hwdec_current(&self) -> Option<String> {
         self.mpv.get_property_string("hwdec-current")
+    }
+
+    pub fn frame_drop_count(&self) -> i64 {
+        self.mpv.get_property_i64("frame-drop-count").unwrap_or(0)
+    }
+
+    pub fn vo_delayed_frame_count(&self) -> i64 {
+        self.mpv
+            .get_property_i64("vo-delayed-frame-count")
+            .unwrap_or(0)
+    }
+
+    pub fn estimated_vf_fps(&self) -> Option<f64> {
+        self.mpv.get_property_f64("estimated-vf-fps")
+    }
+
+    pub fn estimated_display_fps(&self) -> Option<f64> {
+        self.mpv.get_property_f64("estimated-display-fps")
     }
 
     pub fn mailbox_stats(&self) -> MailboxStats {
@@ -269,38 +364,131 @@ impl Drop for MpvEngine {
 fn spawn_render_thread(
     api: Arc<MpvApi>,
     mpv: Arc<MpvHandle>,
-    mpv_dev: ID3D11Device,
-    mpv_ctx: ID3D11DeviceContext,
+    adapter_luid: (u32, i32),
+    mut mpv_dev: ID3D11Device,
+    mut mpv_ctx: ID3D11DeviceContext,
     mailbox: Arc<VideoMailbox>,
     signal: Arc<RenderSignal>,
     swap_pending: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    recoveries_completed: Arc<AtomicU64>,
+    resizes_completed: Arc<AtomicU64>,
     frame_tx: async_channel::Sender<()>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<()>>,
 ) -> Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("loom-mpv-d3d11-render".to_string())
         .spawn(move || {
-            let Ok(mpv_render) = MpvRenderContext::create_d3d11_gpu_next(
-                api,
-                &mpv,
-                mpv_dev.as_raw(),
-                MPV_RENDER_RENDERER_GPU_NEXT,
-            ) else {
-                return;
+            let create_render_ctx = |dev: &ID3D11Device| -> Result<MpvRenderContext> {
+                let ctx = MpvRenderContext::create_d3d11_gpu_next(
+                    api.clone(),
+                    &mpv,
+                    dev.as_raw(),
+                    MPV_RENDER_RENDERER_GPU_NEXT,
+                )?;
+                unsafe {
+                    ctx.set_update_callback(
+                        Some(on_mpv_update_callback),
+                        Arc::as_ptr(&signal) as *mut std::ffi::c_void,
+                    );
+                }
+                Ok(ctx)
             };
-            unsafe {
-                mpv_render.set_update_callback(
-                    Some(on_mpv_update_callback),
-                    Arc::as_ptr(&signal) as *mut std::ffi::c_void,
-                );
-            }
+
+            let mut mpv_render = match create_render_ctx(&mpv_dev) {
+                Ok(ctx) => {
+                    let _ = ready_tx.send(Ok(()));
+                    ctx
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
 
             while !stop_flag.load(Ordering::Acquire) {
                 if swap_pending.swap(false, Ordering::AcqRel) {
                     mpv_render.report_swap();
                 }
 
-                let should_check = {
+                let mut force_render = false;
+                while let Some(cmd) = signal.pop_command() {
+                    match cmd {
+                        RenderCommand::Resize {
+                            consumer_dev,
+                            width,
+                            height,
+                        } => {
+                            if let Ok(Some(_)) = mailbox.rebuild(
+                                &mpv_dev,
+                                &consumer_dev,
+                                width,
+                                height,
+                                false,
+                                false,
+                            ) {
+                                resizes_completed.fetch_add(1, Ordering::AcqRel);
+                                force_render = true;
+                            }
+                        }
+                        RenderCommand::RecoverDevice { consumer_dev } => {
+                            // Snapshot playback state BEFORE destroying the old render context,
+                            // because `mpv_render_context_free` closes the active `vo/libmpv` stream.
+                            let saved_path =
+                                mpv.get_property_string("path").filter(|p| !p.is_empty());
+                            let saved_pos = mpv.get_property_f64("playback-time").unwrap_or(0.0);
+                            let saved_paused =
+                                mpv.get_property_string("pause").is_some_and(|v| v == "yes");
+
+                            unsafe {
+                                mpv_render.set_update_callback(None, std::ptr::null_mut());
+                            }
+                            drop(mpv_render);
+
+                            let recreated = create_factory()
+                                .and_then(|f| {
+                                    find_adapter_by_luid(&f, adapter_luid.0, adapter_luid.1)
+                                })
+                                .and_then(|(_, adapter)| create_d3d11_on_adapter(&adapter));
+                            if let Ok((new_dev, new_ctx)) = recreated {
+                                mpv_dev = new_dev;
+                                mpv_ctx = new_ctx;
+                                let sz = mailbox.stats().size;
+                                let _ = mailbox.rebuild(
+                                    &mpv_dev,
+                                    &consumer_dev,
+                                    sz[0],
+                                    sz[1],
+                                    true,
+                                    true,
+                                );
+                            }
+                            let Ok(next_ctx) = create_render_ctx(&mpv_dev) else {
+                                return;
+                            };
+                            mpv_render = next_ctx;
+                            if let Some(active_path) = saved_path {
+                                let opts = format!("start={saved_pos:.3}");
+                                let _ = mpv.command(&[
+                                    "loadfile",
+                                    &active_path,
+                                    "replace",
+                                    "-1",
+                                    &opts,
+                                ]);
+                                if saved_paused {
+                                    let _ = mpv.set_property_string("pause", "yes");
+                                }
+                            }
+                            recoveries_completed.fetch_add(1, Ordering::AcqRel);
+                            force_render = true;
+                        }
+                    }
+                }
+
+                let should_check = if force_render {
+                    true
+                } else {
                     let mut p = signal.pending.lock().unwrap();
                     if !*p && !stop_flag.load(Ordering::Acquire) {
                         let (guard, _) = signal
@@ -323,7 +511,7 @@ fn spawn_render_thread(
 
                 if should_check {
                     let flags = mpv_render.update();
-                    if (flags & 1) != 0
+                    if (force_render || (flags & 1) != 0)
                         && let Some((gen_id, slot_idx, acq_key, tex, km)) = mailbox.begin_write()
                     {
                         match acquire_keyed_mutex_strict(&km, acq_key, 16) {

@@ -1,16 +1,28 @@
-//! Initial pure GPUI single-page player shell bridging `ViewState` with
-//! `gpui_renderer_d3d11::video_layer`.
+//! Pure GPUI single-page player shell bridging orthogonal [`ViewState`],
+//! keyboard controls, dynamic video resize notifications, and `gpui_renderer_d3d11::video_layer`.
 
 use crate::tokens::{GlassTokens, ThemeMode, ThemeTokens};
-use gpui::{Context, Window, div, prelude::*, px, rgba};
+use gpui::{Context, FocusHandle, KeyDownEvent, Window, div, prelude::*, px, rgba};
 use gpui_renderer_d3d11::video_layer::{
     self, AcquireFrameFn, GlassBlurRect, OnPresentedFn, VideoFrameState,
 };
-use loom_player_core::view_state::{SidebarTab, ViewState};
+use loom_player_core::view_state::{EscAction, SidebarTab, ViewState};
+use std::sync::Arc;
 
 pub const TOP_BAR_HEIGHT_PX: f32 = 40.0;
 pub const SIDEBAR_WIDTH_PX: f32 = 300.0;
 pub const BOTTOM_BAR_HEIGHT_PX: f32 = 56.0;
+
+pub type OnVideoResizeFn = Arc<dyn Fn(u32, u32) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlayerCommand {
+    TogglePause,
+    SeekRelative(f64),
+    ToggleMute,
+}
+
+pub type OnCommandFn = Arc<dyn Fn(PlayerCommand) + Send + Sync>;
 
 pub struct PlayerShellConfig {
     pub hwnd_raw: isize,
@@ -21,9 +33,12 @@ pub struct PlayerShellConfig {
     pub blur_enabled: bool,
     pub acquire_frame: AcquireFrameFn,
     pub on_presented: Option<OnPresentedFn>,
+    pub on_video_resize: Option<OnVideoResizeFn>,
+    pub on_command: Option<OnCommandFn>,
 }
 
 pub struct PlayerShellView {
+    focus_handle: FocusHandle,
     hwnd_raw: isize,
     media_title: String,
     adapter_name: String,
@@ -33,12 +48,17 @@ pub struct PlayerShellView {
     hud_visible: bool,
     acquire_frame: AcquireFrameFn,
     on_presented: Option<OnPresentedFn>,
+    on_video_resize: Option<OnVideoResizeFn>,
+    on_command: Option<OnCommandFn>,
+    last_video_px: [u32; 2],
+    last_viewport_w: f32,
     draws: u64,
 }
 
 impl PlayerShellView {
-    pub fn new(config: PlayerShellConfig) -> Self {
+    pub fn new(config: PlayerShellConfig, cx: &mut Context<Self>) -> Self {
         Self {
+            focus_handle: cx.focus_handle(),
             hwnd_raw: config.hwnd_raw,
             media_title: config.media_title,
             adapter_name: config.adapter_name,
@@ -48,8 +68,16 @@ impl PlayerShellView {
             hud_visible: true,
             acquire_frame: config.acquire_frame,
             on_presented: config.on_presented,
+            on_video_resize: config.on_video_resize,
+            on_command: config.on_command,
+            last_video_px: [0, 0],
+            last_viewport_w: 1280.0,
             draws: 0,
         }
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
     }
 
     pub fn view_state(&self) -> ViewState {
@@ -63,6 +91,85 @@ impl PlayerShellView {
     pub fn draws(&self) -> u64 {
         self.draws
     }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let alt = event.keystroke.modifiers.alt;
+
+        if alt {
+            let tab = match key {
+                "1" => Some(SidebarTab::Playlist),
+                "2" => Some(SidebarTab::Danmaku),
+                "3" => Some(SidebarTab::Enhance),
+                _ => None,
+            };
+            if let Some(tab) = tab {
+                self.view_state.activate_tab(tab, self.last_viewport_w);
+                cx.notify();
+                return;
+            }
+        }
+
+        match key {
+            "space" | "k" => {
+                if let Some(cb) = &self.on_command {
+                    cb(PlayerCommand::TogglePause);
+                }
+            }
+            "left" => {
+                if let Some(cb) = &self.on_command {
+                    cb(PlayerCommand::SeekRelative(-5.0));
+                }
+            }
+            "right" => {
+                if let Some(cb) = &self.on_command {
+                    cb(PlayerCommand::SeekRelative(5.0));
+                }
+            }
+            "m" => {
+                if let Some(cb) = &self.on_command {
+                    cb(PlayerCommand::ToggleMute);
+                }
+            }
+            "w" => {
+                self.view_state.toggle_wide();
+                cx.notify();
+            }
+            "t" => {
+                let was_fs = self.view_state.fullscreen;
+                self.view_state.toggle_window_fill();
+                if was_fs && !self.view_state.fullscreen {
+                    window.toggle_fullscreen();
+                }
+                cx.notify();
+            }
+            "f" => {
+                self.view_state.toggle_fullscreen();
+                window.toggle_fullscreen();
+                cx.notify();
+            }
+            "p" => {
+                let was_fs = self.view_state.fullscreen;
+                self.view_state.toggle_mini_ontop();
+                if was_fs && !self.view_state.fullscreen {
+                    window.toggle_fullscreen();
+                }
+                cx.notify();
+            }
+            "escape" => {
+                if self.view_state.consume_escape(false, false) == EscAction::ExitFullscreen {
+                    window.toggle_fullscreen();
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Drop for PlayerShellView {
@@ -73,12 +180,13 @@ impl Drop for PlayerShellView {
 }
 
 impl Render for PlayerShellView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.draws += 1;
         let vp = window.viewport_size();
         let scale = window.scale_factor();
         let vp_w = f32::from(vp.width);
         let vp_h = f32::from(vp.height);
+        self.last_viewport_w = vp_w;
         let vw_px = (vp_w * scale).max(2.0);
         let vh_px = (vp_h * scale).max(2.0);
 
@@ -103,6 +211,14 @@ impl Render for PlayerShellView {
                 (vh_px - top - bottom).max(2.0),
             )
         };
+
+        let target_px = [vw.round().max(2.0) as u32, vh.round().max(2.0) as u32];
+        if target_px != self.last_video_px {
+            self.last_video_px = target_px;
+            if let Some(cb) = &self.on_video_resize {
+                cb(target_px[0], target_px[1]);
+            }
+        }
 
         let mut blur_rects = Vec::new();
         if self.blur_enabled && self.hud_visible {
@@ -182,6 +298,8 @@ impl Render for PlayerShellView {
         };
 
         div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .relative()
             .text_color(hud_text_primary)

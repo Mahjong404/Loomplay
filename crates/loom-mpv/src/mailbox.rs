@@ -237,6 +237,8 @@ impl VideoMailbox {
     /// Allocates a fresh generation of 3 shared textures (for resize or Device Lost recovery).
     /// Retains the previous pool's currently displayed frame until the first frame of the new
     /// generation is published (unless `drop_old_immediately` is true, e.g. on Device Lost).
+    /// Returns `Ok(None)` when the requested dimensions already match the active pool and
+    /// `force_rebuild` is false.
     pub fn rebuild(
         &self,
         mpv_dev: &ID3D11Device,
@@ -244,8 +246,14 @@ impl VideoMailbox {
         w: u32,
         h: u32,
         drop_old_immediately: bool,
-    ) -> Result<u64> {
+        force_rebuild: bool,
+    ) -> Result<Option<u64>> {
+        let w = w.max(2);
+        let h = h.max(2);
         let mut g = self.inner.lock().unwrap();
+        if !force_rebuild && !drop_old_immediately && g.active.w == w && g.active.h == h {
+            return Ok(None);
+        }
         let next_gen = g.active.generation + 1;
         let new_pool = MailboxPool::new(next_gen, mpv_dev, consumer_dev, w, h)?;
         if let Some(mut old_retiring) = g.retiring.take() {
@@ -257,7 +265,7 @@ impl VideoMailbox {
         } else {
             g.retiring = Some(prev);
         }
-        Ok(next_gen)
+        Ok(Some(next_gen))
     }
 
     /// Producer claims a writable slot from the active generation.
@@ -394,5 +402,22 @@ mod tests {
         assert_eq!(released, Some(0));
         assert_eq!(s.states[0], SlotState::Free);
         assert_eq!(s.states[1], SlotState::Displayed);
+    }
+
+    #[test]
+    fn paused_redraw_keeps_displayed_slot_held_and_never_corrupts_state() {
+        let mut s = MailboxSchedule::default();
+        let (i0, _) = s.claim_write().unwrap();
+        s.complete_write(i0, true);
+        assert_eq!(s.commit_display_swap(0), None);
+        assert_eq!(s.displayed, Some(0));
+        assert_eq!(s.latest_published, None);
+
+        // During pause, no new frame is published; displayed remains pinned at slot 0
+        // and any subsequent writer claim only uses Free slots 1 or 2.
+        let (next_slot, next_key) = s.claim_write().unwrap();
+        assert_ne!(next_slot, 0);
+        assert_eq!(next_key, 0);
+        assert_eq!(s.states[0], SlotState::Displayed);
     }
 }

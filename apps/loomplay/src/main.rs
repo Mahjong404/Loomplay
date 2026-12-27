@@ -3,6 +3,8 @@
 //! Assembles the single GPUI window (`gpui_renderer_d3d11` consumer) with the headless
 //! `loom-mpv` producer over same-LUID D3D11 3-slot Mailbox shared textures.
 
+mod verify;
+
 use anyhow::{Context, Result, bail};
 use gpui::{
     App, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
@@ -12,9 +14,11 @@ use gpui_platform_windows::WindowsPlatform;
 use gpui_renderer_d3d11::video_layer::{self, AcquireFrameFn, OnPresentedFn};
 use loom_mpv::dxgi::{create_factory, select_adapter};
 use loom_mpv::engine::{MpvEngine, MpvEngineConfig};
-use loom_player_core::presets::GpuPreference;
+use loom_player_core::presets::{GpuPreference, InterpolationPreset, UpscalerPreset};
 use loom_player_core::view_state::ViewState;
-use loom_player_ui::shell::{PlayerShellConfig, PlayerShellView};
+use loom_player_ui::shell::{
+    OnCommandFn, OnVideoResizeFn, PlayerCommand, PlayerShellConfig, PlayerShellView,
+};
 use loom_player_ui::tokens::ThemeMode;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
@@ -23,6 +27,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::Instant;
+use verify::{VerifyConfig, run_verification};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
 use windows::Win32::System::LibraryLoader::{
@@ -39,9 +45,18 @@ struct LaunchArgs {
     fullscreen: bool,
     blur_enabled: bool,
     audio_enabled: bool,
+    shader_cache_enabled: bool,
+    interpolation: InterpolationPreset,
+    display_fps_override: Option<f64>,
+    upscaler: UpscalerPreset,
+    shaders_dir: Option<PathBuf>,
     hwdec: String,
     dll_path: Option<PathBuf>,
     data_root: Option<PathBuf>,
+    verify_mode: Option<String>,
+    verify_secs: f64,
+    verify_switches: u32,
+    verify_out: Option<PathBuf>,
 }
 
 impl LaunchArgs {
@@ -53,9 +68,18 @@ impl LaunchArgs {
             fullscreen: false,
             blur_enabled: true,
             audio_enabled: true,
+            shader_cache_enabled: true,
+            interpolation: InterpolationPreset::Off,
+            display_fps_override: None,
+            upscaler: UpscalerPreset::None,
+            shaders_dir: None,
             hwdec: "auto-safe".to_string(),
             dll_path: None,
             data_root: None,
+            verify_mode: None,
+            verify_secs: 6.0,
+            verify_switches: 0,
+            verify_out: None,
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -79,6 +103,36 @@ impl LaunchArgs {
                     args.audio_enabled =
                         !matches!(it.next().as_deref(), Some("off" | "0" | "false"));
                 }
+                "--shader-cache" => {
+                    args.shader_cache_enabled =
+                        !matches!(it.next().as_deref(), Some("off" | "0" | "false"));
+                }
+                "--interp" => {
+                    if let Some(val) = it.next() {
+                        args.interpolation = match val.to_ascii_lowercase().as_str() {
+                            "film" => InterpolationPreset::Film,
+                            "anime" => InterpolationPreset::Anime,
+                            "linear" => InterpolationPreset::SmoothLinear,
+                            _ => InterpolationPreset::Off,
+                        };
+                    }
+                }
+                "--display-fps" => {
+                    args.display_fps_override = it.next().and_then(|s| s.parse().ok());
+                }
+                "--upscaler" => {
+                    if let Some(val) = it.next() {
+                        args.upscaler = match val.to_ascii_lowercase().as_str() {
+                            "anime-light" => UpscalerPreset::AnimeLight,
+                            "anime-high" => UpscalerPreset::AnimeHigh,
+                            "artcnn" => UpscalerPreset::ArtCnn,
+                            "cunny" => UpscalerPreset::CuNny,
+                            "fsrcnnx" => UpscalerPreset::Fsrcnnx,
+                            _ => UpscalerPreset::None,
+                        };
+                    }
+                }
+                "--shaders-dir" => args.shaders_dir = it.next().map(PathBuf::from),
                 "--hwdec" => {
                     if let Some(val) = it.next() {
                         args.hwdec = val;
@@ -86,6 +140,18 @@ impl LaunchArgs {
                 }
                 "--dll" => args.dll_path = it.next().map(PathBuf::from),
                 "--root" => args.data_root = it.next().map(PathBuf::from),
+                "--verify-phase1" => args.verify_mode = it.next(),
+                "--secs" => {
+                    if let Some(v) = it.next().and_then(|s| s.parse().ok()) {
+                        args.verify_secs = v;
+                    }
+                }
+                "--switches" => {
+                    if let Some(v) = it.next().and_then(|s| s.parse().ok()) {
+                        args.verify_switches = v;
+                    }
+                }
+                "--out" => args.verify_out = it.next().map(PathBuf::from),
                 other if !other.starts_with("--") && args.media_path.is_none() => {
                     args.media_path = Some(PathBuf::from(other));
                 }
@@ -171,6 +237,7 @@ fn main() -> Result<()> {
         SetUnhandledExceptionFilter(Some(crash_handler));
     }
 
+    let t_launch = Instant::now();
     let args = LaunchArgs::parse();
     let data_root = resolve_data_root(args.data_root.clone());
     let dll_path = resolve_libmpv_dll(args.dll_path.clone())?;
@@ -231,6 +298,7 @@ fn main() -> Result<()> {
                 let scale = window.scale_factor();
                 let init_w = ((f32::from(vp.width) * scale).round() as u32).max(2);
                 let init_h = ((f32::from(vp.height) * scale).round() as u32).max(2);
+                let log_path = data_root.join("logs").join("loomplay-mpv.log");
 
                 let engine = Arc::new(
                     MpvEngine::start(
@@ -241,12 +309,28 @@ fn main() -> Result<()> {
                             adapter_luid,
                             hwdec: args.hwdec.clone(),
                             audio_enabled: args.audio_enabled,
-                            log_file: Some(data_root.join("logs").join("loomplay-mpv.log")),
+                            shader_cache_enabled: args.shader_cache_enabled,
+                            log_file: Some(log_path.clone()),
                         },
                         &consumer_dev,
                     )
                     .expect("Starting MpvEngine"),
                 );
+
+                let _ = engine.apply_interpolation(args.interpolation);
+                if let Some(hz) = args.display_fps_override {
+                    let _ = engine.set_display_fps(hz);
+                }
+                if args.upscaler != UpscalerPreset::None {
+                    let shaders_dir = args
+                        .shaders_dir
+                        .clone()
+                        .unwrap_or_else(|| data_root.join("shaders"));
+                    let _ = engine.apply_upscaler(&args.upscaler, &shaders_dir);
+                }
+                if args.verify_mode.is_some() {
+                    let _ = engine.set_loop_file(true);
+                }
 
                 if let Some(media) = &args.media_path
                     && let Err(err) = engine.load_file(media)
@@ -254,6 +338,7 @@ fn main() -> Result<()> {
                     eprintln!("[loomplay] failed to load {}: {err:#}", media.display());
                 }
 
+                let first_presented_us = Arc::new(AtomicU64::new(0));
                 let observed_device_gen = Arc::new(AtomicU64::new(initial_device_gen));
                 let engine_acquire = engine.clone();
                 let gen_acquire = observed_device_gen.clone();
@@ -262,21 +347,43 @@ fn main() -> Result<()> {
                         video_layer::get_window_device(hwnd_raw)
                         && latest_gen != gen_acquire.load(Ordering::Acquire)
                     {
-                        let size = engine_acquire.mailbox_stats().size;
-                        if engine_acquire
-                            .resize_mailbox(&latest_dev, size[0], size[1], true)
-                            .is_ok()
-                        {
-                            gen_acquire.store(latest_gen, Ordering::Release);
-                        }
+                        gen_acquire.store(latest_gen, Ordering::Release);
+                        engine_acquire.recover_device_lost(latest_dev);
                     }
                     engine_acquire.mailbox().acquire_for_display()
                 });
 
                 let engine_pres = engine.clone();
+                let first_pres_cb = first_presented_us.clone();
                 let on_presented: OnPresentedFn = Arc::new(move |switched: bool| {
                     if switched {
+                        let _ = first_pres_cb.compare_exchange(
+                            0,
+                            t_launch.elapsed().as_micros() as u64,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
                         engine_pres.notify_presented();
+                    }
+                });
+
+                let engine_resize = engine.clone();
+                let on_video_resize: OnVideoResizeFn = Arc::new(move |w, h| {
+                    if let Some((dev, _, _)) = video_layer::get_window_device(hwnd_raw) {
+                        engine_resize.request_resize(dev, w, h);
+                    }
+                });
+
+                let engine_cmd = engine.clone();
+                let on_command: OnCommandFn = Arc::new(move |cmd| match cmd {
+                    PlayerCommand::TogglePause => {
+                        let _ = engine_cmd.toggle_pause();
+                    }
+                    PlayerCommand::SeekRelative(secs) => {
+                        let _ = engine_cmd.seek_relative(secs);
+                    }
+                    PlayerCommand::ToggleMute => {
+                        let _ = engine_cmd.toggle_mute();
                     }
                 });
 
@@ -294,21 +401,55 @@ fn main() -> Result<()> {
                 })
                 .detach();
 
-                cx.new(|_| {
-                    PlayerShellView::new(PlayerShellConfig {
-                        hwnd_raw,
-                        media_title,
-                        adapter_name,
-                        initial_view_state: ViewState {
-                            fullscreen: args.fullscreen,
-                            ..Default::default()
+                let view = cx.new(|cx| {
+                    PlayerShellView::new(
+                        PlayerShellConfig {
+                            hwnd_raw,
+                            media_title,
+                            adapter_name,
+                            initial_view_state: ViewState {
+                                fullscreen: args.fullscreen,
+                                ..Default::default()
+                            },
+                            theme_mode: ThemeMode::Dark,
+                            blur_enabled: args.blur_enabled,
+                            acquire_frame,
+                            on_presented: Some(on_presented),
+                            on_video_resize: Some(on_video_resize),
+                            on_command: Some(on_command),
                         },
-                        theme_mode: ThemeMode::Dark,
-                        blur_enabled: args.blur_enabled,
-                        acquire_frame,
-                        on_presented: Some(on_presented),
+                        cx,
+                    )
+                });
+
+                window.focus(&view.read(cx).focus_handle().clone(), cx);
+
+                if let Some(mode) = args.verify_mode.clone()
+                    && let Some(media_path) = args.media_path.clone()
+                {
+                    let out_path = args
+                        .verify_out
+                        .clone()
+                        .unwrap_or_else(|| data_root.join(format!("phase1-{mode}.json")));
+                    let cfg = VerifyConfig {
+                        mode,
+                        secs: args.verify_secs,
+                        episode_switches: args.verify_switches,
+                        media_path,
+                        out_path,
+                        log_path,
+                    };
+                    let view_weak = view.downgrade();
+                    let engine_v = engine.clone();
+                    let first_v = first_presented_us.clone();
+                    cx.spawn(async move |cx| {
+                        run_verification(cx, cfg, engine_v, view_weak, hwnd_raw, t_launch, first_v)
+                            .await;
                     })
-                })
+                    .detach();
+                }
+
+                view
             },
         );
 
