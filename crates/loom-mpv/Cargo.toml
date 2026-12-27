@@ -1,0 +1,17 @@
+[package]
+name = "loom-mpv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+libloading.workspace = true
+loom-player-core = { path = "../loom-player-core" }
+serde.workspace = true
+windows.workspace = true
+
+[lints]
+workspace = true
