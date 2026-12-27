@@ -14,6 +14,8 @@ use gpui_platform_windows::WindowsPlatform;
 use gpui_renderer_d3d11::video_layer::{self, AcquireFrameFn, OnPresentedFn};
 use loom_mpv::dxgi::{create_factory, select_adapter};
 use loom_mpv::engine::{MpvEngine, MpvEngineConfig};
+use loom_mpv::window_win32::{SavedWindowRect, apply_mini_ontop, monitor_refresh_hz};
+use loom_player_core::playback::PlaybackSnapshot;
 use loom_player_core::presets::{GpuPreference, InterpolationPreset, UpscalerPreset};
 use loom_player_core::view_state::ViewState;
 use loom_player_ui::shell::{
@@ -24,10 +26,10 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use verify::{VerifyConfig, run_verification};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
@@ -375,6 +377,9 @@ fn main() -> Result<()> {
                 });
 
                 let engine_cmd = engine.clone();
+                let data_root_cmd = data_root.clone();
+                let saved_mini_rect: Arc<Mutex<Option<SavedWindowRect>>> =
+                    Arc::new(Mutex::new(None));
                 let on_command: OnCommandFn = Arc::new(move |cmd| match cmd {
                     PlayerCommand::TogglePause => {
                         let _ = engine_cmd.toggle_pause();
@@ -382,8 +387,40 @@ fn main() -> Result<()> {
                     PlayerCommand::SeekRelative(secs) => {
                         let _ = engine_cmd.seek_relative(secs);
                     }
+                    PlayerCommand::SeekAbsolute(secs) => {
+                        let _ = engine_cmd.seek_absolute(secs);
+                    }
+                    PlayerCommand::SetSpeed(spd) => {
+                        let _ = engine_cmd.set_speed(spd);
+                    }
+                    PlayerCommand::AdjustVolume(delta) => {
+                        let _ = engine_cmd.adjust_volume(delta);
+                    }
+                    PlayerCommand::SetVolume(vol) => {
+                        let _ = engine_cmd.set_volume(vol);
+                    }
                     PlayerCommand::ToggleMute => {
                         let _ = engine_cmd.toggle_mute();
+                    }
+                    PlayerCommand::FrameStep => {
+                        let _ = engine_cmd.frame_step();
+                    }
+                    PlayerCommand::FrameBackStep => {
+                        let _ = engine_cmd.frame_back_step();
+                    }
+                    PlayerCommand::Screenshot => {
+                        let shots = data_root_cmd.join("screenshots");
+                        let _ = std::fs::create_dir_all(&shots);
+                        let ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let out = shots.join(format!("loomplay-{ts}.png"));
+                        let _ = engine_cmd.screenshot_to_file(&out, false);
+                    }
+                    PlayerCommand::SetMiniOnTop(enable) => {
+                        let mut guard = saved_mini_rect.lock().unwrap();
+                        apply_mini_ontop(hwnd_raw, enable, &mut guard);
                     }
                 });
 
@@ -423,6 +460,45 @@ fn main() -> Result<()> {
                 });
 
                 window.focus(&view.read(cx).focus_handle().clone(), cx);
+
+                // Lightweight metadata & cross-monitor refresh-rate sync (never polls video frames).
+                if args.verify_mode.is_none() {
+                    let view_sync = view.downgrade();
+                    let engine_sync = engine.clone();
+                    let manual_fps = args.display_fps_override.is_some();
+                    let has_media_init = args.media_path.is_some();
+                    cx.spawn(async move |cx| {
+                        loop {
+                            let monitor_hz = monitor_refresh_hz(hwnd_raw);
+                            if !manual_fps && let Some(hz) = monitor_hz {
+                                let _ = engine_sync.sync_display_fps(hz);
+                            }
+                            let snap = PlaybackSnapshot {
+                                has_media: has_media_init || engine_sync.duration().is_some(),
+                                position_secs: engine_sync.playback_time().unwrap_or(0.0),
+                                duration_secs: engine_sync.duration().unwrap_or(0.0),
+                                paused: engine_sync.is_paused(),
+                                muted: engine_sync.is_muted(),
+                                volume_pct: engine_sync.volume(),
+                                speed: engine_sync.speed(),
+                                hwdec: engine_sync.hwdec_current(),
+                                monitor_hz,
+                            };
+                            let updated = cx.update(|cx| {
+                                view_sync
+                                    .update(cx, |v, cx| v.update_snapshot(snap, cx))
+                                    .is_ok()
+                            });
+                            if !updated {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(200))
+                                .await;
+                        }
+                    })
+                    .detach();
+                }
 
                 if let Some(mode) = args.verify_mode.clone()
                     && let Some(media_path) = args.media_path.clone()

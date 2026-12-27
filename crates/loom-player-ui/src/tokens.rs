@@ -8,6 +8,10 @@ pub enum ThemeMode {
     Light,
 }
 
+pub const WINDOW_RADIUS_NORMAL: f32 = 16.0;
+pub const WINDOW_RADIUS_MAXIMIZED: f32 = 4.0;
+pub const WINDOW_RADIUS_FULLSCREEN: f32 = 0.0;
+
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeTokens {
     pub bg_window: u32,
@@ -19,6 +23,10 @@ pub struct ThemeTokens {
     pub text_secondary: u32,
     pub accent_primary: u32,
     pub accent_selected: u32,
+    pub state_working: u32,
+    pub state_done: u32,
+    pub state_blocked: u32,
+    pub state_error: u32,
 }
 
 impl ThemeTokens {
@@ -32,6 +40,10 @@ impl ThemeTokens {
         text_secondary: 0x9EA4_B5FF,
         accent_primary: 0xAFBA_FFFF,
         accent_selected: 0x363B_58FF,
+        state_working: 0x80C6_EDFF,
+        state_done: 0x81D7_AFFF,
+        state_blocked: 0xF1BC_77FF,
+        state_error: 0xF496_A6FF,
     };
 
     pub const LIGHT: Self = Self {
@@ -44,6 +56,10 @@ impl ThemeTokens {
         text_secondary: 0x6770_82FF,
         accent_primary: 0x4756_BDFF,
         accent_selected: 0xE5E9_FFFF,
+        state_working: 0x1469_95FF,
+        state_done: 0x1678_56FF,
+        state_blocked: 0xA459_0CFF,
+        state_error: 0xB337_53FF,
     };
 
     pub const fn for_mode(mode: ThemeMode) -> Self {

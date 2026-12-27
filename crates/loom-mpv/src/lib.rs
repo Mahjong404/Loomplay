@@ -7,3 +7,4 @@ pub mod dxgi;
 pub mod engine;
 pub mod mailbox;
 pub mod mpv_ffi;
+pub mod window_win32;

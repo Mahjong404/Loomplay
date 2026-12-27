@@ -93,6 +93,7 @@ pub struct MpvEngine {
     stop_flag: Arc<AtomicBool>,
     recoveries_completed: Arc<AtomicU64>,
     resizes_completed: Arc<AtomicU64>,
+    last_display_fps_millihz: AtomicU64,
     frame_rx: async_channel::Receiver<()>,
     frame_tx: async_channel::Sender<()>,
     render_thread: Mutex<Option<JoinHandle<()>>>,
@@ -183,6 +184,7 @@ impl MpvEngine {
             stop_flag,
             recoveries_completed,
             resizes_completed,
+            last_display_fps_millihz: AtomicU64::new(0),
             frame_rx,
             frame_tx,
             render_thread: Mutex::new(Some(render_thread)),
@@ -235,9 +237,49 @@ impl MpvEngine {
             .command(&["seek", &format!("{secs:.3}"), "relative"])
     }
 
-    pub fn set_speed(&self, speed: f64) -> Result<()> {
+    pub fn seek_absolute(&self, secs: f64) -> Result<()> {
         self.mpv
-            .set_property_string("speed", &format!("{speed:.2}"))
+            .command(&["seek", &format!("{:.3}", secs.max(0.0)), "absolute"])
+    }
+
+    pub fn frame_step(&self) -> Result<()> {
+        self.mpv.command(&["frame-step"])
+    }
+
+    pub fn frame_back_step(&self) -> Result<()> {
+        self.mpv.command(&["frame-back-step"])
+    }
+
+    pub fn set_volume(&self, volume_pct: f64) -> Result<()> {
+        let clamped = loom_player_core::playback::clamp_volume(volume_pct);
+        self.mpv
+            .set_property_string("volume", &format!("{clamped:.0}"))
+    }
+
+    pub fn adjust_volume(&self, delta_pct: f64) -> Result<f64> {
+        let next = loom_player_core::playback::clamp_volume(self.volume() + delta_pct);
+        self.set_volume(next)?;
+        Ok(next)
+    }
+
+    pub fn volume(&self) -> f64 {
+        self.mpv.get_property_f64("volume").unwrap_or(100.0)
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.mpv
+            .get_property_string("mute")
+            .is_some_and(|v| v == "yes")
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.mpv.get_property_f64("speed").unwrap_or(1.0)
+    }
+
+    pub fn set_speed(&self, speed: f64) -> Result<()> {
+        let clamped = loom_player_core::playback::clamp_speed(speed);
+        self.mpv
+            .set_property_string("speed", &format!("{clamped:.2}"))
     }
 
     pub fn apply_interpolation(&self, preset: InterpolationPreset) -> Result<()> {
@@ -249,8 +291,21 @@ impl MpvEngine {
     }
 
     pub fn set_display_fps(&self, hz: f64) -> Result<()> {
+        self.last_display_fps_millihz
+            .store((hz * 1000.0).round() as u64, Ordering::Release);
         self.mpv
             .set_property_string("display-fps-override", &format!("{hz:.2}"))
+    }
+
+    /// Dynamically updates `display-fps-override` only when the current monitor refresh rate
+    /// actually changed (e.g. after dragging across a 200Hz primary and 60Hz secondary screen).
+    pub fn sync_display_fps(&self, hz: f64) -> Result<bool> {
+        let mhz = (hz * 1000.0).round() as u64;
+        if mhz == 0 || self.last_display_fps_millihz.load(Ordering::Acquire) == mhz {
+            return Ok(false);
+        }
+        self.set_display_fps(hz)?;
+        Ok(true)
     }
 
     pub fn apply_hdr_tone_mapping(&self, preset: HdrToneMappingPreset) -> Result<()> {

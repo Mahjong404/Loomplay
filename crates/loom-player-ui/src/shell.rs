@@ -1,17 +1,32 @@
 //! Pure GPUI single-page player shell bridging orthogonal [`ViewState`],
-//! keyboard controls, dynamic video resize notifications, and `gpui_renderer_d3d11::video_layer`.
+//! Bilibili muscle-memory shortcuts, 2.5s HUD auto-hide, dynamic video resize,
+//! and `gpui_renderer_d3d11::video_layer`.
 
+use crate::bottom_bar::{
+    render_active_popover, render_bottom_controls, render_danmaku_bar, render_osd_toast,
+};
 use crate::tokens::{GlassTokens, ThemeMode, ThemeTokens};
-use gpui::{Context, FocusHandle, KeyDownEvent, Window, div, prelude::*, px, rgba};
+use crate::top_bar::render_top_bar;
+use gpui::{
+    Context, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Window, div, prelude::*, px, rgba,
+};
 use gpui_renderer_d3d11::video_layer::{
     self, AcquireFrameFn, GlassBlurRect, OnPresentedFn, VideoFrameState,
 };
+use loom_player_core::playback::{
+    DEFAULT_SEEK_STEP_SECS, HoldSpeedAction, HoldSpeedController, HudAutoHide, PlaybackSnapshot,
+    clamp_speed,
+};
 use loom_player_core::view_state::{EscAction, SidebarTab, ViewState};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const TOP_BAR_HEIGHT_PX: f32 = 40.0;
 pub const SIDEBAR_WIDTH_PX: f32 = 300.0;
 pub const BOTTOM_BAR_HEIGHT_PX: f32 = 56.0;
+pub const DANMAKU_BAR_HEIGHT_PX: f32 = 44.0;
+const OSD_TOAST_DURATION: Duration = Duration::from_millis(1400);
 
 pub type OnVideoResizeFn = Arc<dyn Fn(u32, u32) + Send + Sync>;
 
@@ -19,10 +34,26 @@ pub type OnVideoResizeFn = Arc<dyn Fn(u32, u32) + Send + Sync>;
 pub enum PlayerCommand {
     TogglePause,
     SeekRelative(f64),
+    SeekAbsolute(f64),
+    SetSpeed(f64),
+    AdjustVolume(f64),
+    SetVolume(f64),
     ToggleMute,
+    FrameStep,
+    FrameBackStep,
+    Screenshot,
+    SetMiniOnTop(bool),
 }
 
 pub type OnCommandFn = Arc<dyn Fn(PlayerCommand) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivePopover {
+    #[default]
+    None,
+    Speed,
+    Volume,
+}
 
 pub struct PlayerShellConfig {
     pub hwnd_raw: isize,
@@ -45,7 +76,13 @@ pub struct PlayerShellView {
     view_state: ViewState,
     theme_mode: ThemeMode,
     blur_enabled: bool,
-    hud_visible: bool,
+    snapshot: PlaybackSnapshot,
+    active_popover: ActivePopover,
+    show_remaining_time: bool,
+    timeline_hovered: bool,
+    hud_auto_hide: HudAutoHide,
+    hold_speed: HoldSpeedController,
+    osd_toast: Option<(String, Instant)>,
     acquire_frame: AcquireFrameFn,
     on_presented: Option<OnPresentedFn>,
     on_video_resize: Option<OnVideoResizeFn>,
@@ -65,7 +102,13 @@ impl PlayerShellView {
             view_state: config.initial_view_state,
             theme_mode: config.theme_mode,
             blur_enabled: config.blur_enabled,
-            hud_visible: true,
+            snapshot: PlaybackSnapshot::default(),
+            active_popover: ActivePopover::None,
+            show_remaining_time: false,
+            timeline_hovered: false,
+            hud_auto_hide: HudAutoHide::default(),
+            hold_speed: HoldSpeedController::default(),
+            osd_toast: None,
             acquire_frame: config.acquire_frame,
             on_presented: config.on_presented,
             on_video_resize: config.on_video_resize,
@@ -80,16 +123,203 @@ impl PlayerShellView {
         &self.focus_handle
     }
 
+    pub fn media_title(&self) -> &str {
+        &self.media_title
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    pub fn theme_mode(&self) -> ThemeMode {
+        self.theme_mode
+    }
+
+    pub fn blur_enabled(&self) -> bool {
+        self.blur_enabled
+    }
+
     pub fn view_state(&self) -> ViewState {
         self.view_state
     }
 
-    pub fn view_state_mut(&mut self) -> &mut ViewState {
-        &mut self.view_state
+    pub fn snapshot(&self) -> &PlaybackSnapshot {
+        &self.snapshot
+    }
+
+    pub fn active_popover(&self) -> ActivePopover {
+        self.active_popover
+    }
+
+    pub fn show_remaining_time(&self) -> bool {
+        self.show_remaining_time
+    }
+
+    pub fn timeline_hovered(&self) -> bool {
+        self.timeline_hovered
     }
 
     pub fn draws(&self) -> u64 {
         self.draws
+    }
+
+    /// Periodic UI state sync (called by app's 200ms metadata task — never polls video frames).
+    pub fn update_snapshot(&mut self, next: PlaybackSnapshot, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if let HoldSpeedAction::EnterTempSpeed(spd) = self.hold_speed.check_hold(now) {
+            self.dispatch_command(PlayerCommand::SetSpeed(spd), cx);
+        }
+        if self.osd_toast.as_ref().is_some_and(|(_, exp)| now >= *exp) {
+            self.osd_toast = None;
+        }
+        let changed = self.snapshot != next;
+        self.snapshot = next;
+        if changed || self.view_state.uses_video_glass_hud() {
+            cx.notify();
+        }
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.osd_toast = Some((msg.into(), Instant::now() + OSD_TOAST_DURATION));
+        cx.notify();
+    }
+
+    pub fn dispatch_command(&mut self, cmd: PlayerCommand, cx: &mut Context<Self>) {
+        self.hud_auto_hide.bump(Instant::now());
+        if let Some(cb) = &self.on_command {
+            cb(cmd);
+        }
+        match cmd {
+            PlayerCommand::TogglePause => {
+                self.snapshot.paused = !self.snapshot.paused;
+                self.show_toast(
+                    if self.snapshot.paused {
+                        "已暂停"
+                    } else {
+                        "继续播放"
+                    },
+                    cx,
+                );
+            }
+            PlayerCommand::SeekRelative(secs) => {
+                let sign = if secs >= 0.0 { "+" } else { "" };
+                self.show_toast(format!("跳转 {sign}{secs:.0}s"), cx);
+            }
+            PlayerCommand::SetSpeed(spd) => {
+                self.snapshot.speed = clamp_speed(spd);
+                if !self.hold_speed.is_holding_temp_speed() {
+                    self.show_toast(format!("倍速 {:.2}x", self.snapshot.speed), cx);
+                }
+            }
+            PlayerCommand::AdjustVolume(delta) => {
+                self.snapshot.volume_pct =
+                    loom_player_core::playback::clamp_volume(self.snapshot.volume_pct + delta);
+                self.show_toast(format!("音量 {:.0}%", self.snapshot.volume_pct), cx);
+            }
+            PlayerCommand::SetVolume(vol) => {
+                self.snapshot.volume_pct = loom_player_core::playback::clamp_volume(vol);
+                self.show_toast(format!("音量 {:.0}%", self.snapshot.volume_pct), cx);
+            }
+            PlayerCommand::ToggleMute => {
+                self.snapshot.muted = !self.snapshot.muted;
+                self.show_toast(
+                    if self.snapshot.muted {
+                        "已静音"
+                    } else {
+                        "取消静音"
+                    },
+                    cx,
+                );
+            }
+            PlayerCommand::Screenshot => {
+                self.show_toast("已保存截图", cx);
+            }
+            _ => cx.notify(),
+        }
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme_mode = match self.theme_mode {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        };
+        cx.notify();
+    }
+
+    pub fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
+        self.hud_auto_hide.bump(Instant::now());
+        self.view_state.drawer_open = !self.view_state.drawer_open;
+        cx.notify();
+    }
+
+    pub fn toggle_remaining_time(&mut self, cx: &mut Context<Self>) {
+        self.show_remaining_time = !self.show_remaining_time;
+        cx.notify();
+    }
+
+    pub fn set_timeline_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if self.timeline_hovered != hovered {
+            self.timeline_hovered = hovered;
+            self.hud_auto_hide.bump(Instant::now());
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_popover(&mut self, pop: ActivePopover, cx: &mut Context<Self>) {
+        self.hud_auto_hide.bump(Instant::now());
+        self.active_popover = if self.active_popover == pop {
+            ActivePopover::None
+        } else {
+            pop
+        };
+        cx.notify();
+    }
+
+    pub fn close_popover(&mut self, cx: &mut Context<Self>) {
+        self.active_popover = ActivePopover::None;
+        cx.notify();
+    }
+
+    pub fn toggle_wide(&mut self, cx: &mut Context<Self>) {
+        self.hud_auto_hide.bump(Instant::now());
+        self.view_state.toggle_wide();
+        cx.notify();
+    }
+
+    pub fn toggle_window_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud_auto_hide.bump(Instant::now());
+        let was_fs = self.view_state.fullscreen;
+        let was_mini = self.view_state.mini_ontop;
+        self.view_state.toggle_window_fill();
+        if was_fs && !self.view_state.fullscreen {
+            window.toggle_fullscreen();
+        }
+        if was_mini && !self.view_state.mini_ontop {
+            self.dispatch_command(PlayerCommand::SetMiniOnTop(false), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud_auto_hide.bump(Instant::now());
+        let was_mini = self.view_state.mini_ontop;
+        self.view_state.toggle_fullscreen();
+        if was_mini && !self.view_state.mini_ontop {
+            self.dispatch_command(PlayerCommand::SetMiniOnTop(false), cx);
+        }
+        window.toggle_fullscreen();
+        cx.notify();
+    }
+
+    pub fn toggle_mini_ontop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud_auto_hide.bump(Instant::now());
+        let was_fs = self.view_state.fullscreen;
+        self.view_state.toggle_mini_ontop();
+        if was_fs && !self.view_state.fullscreen {
+            window.toggle_fullscreen();
+        }
+        self.dispatch_command(PlayerCommand::SetMiniOnTop(self.view_state.mini_ontop), cx);
+        cx.notify();
     }
 
     fn handle_key_down(
@@ -98,6 +328,8 @@ impl PlayerShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let now = Instant::now();
+        self.hud_auto_hide.bump(now);
         let key = event.keystroke.key.as_str();
         let alt = event.keystroke.modifiers.alt;
 
@@ -116,58 +348,64 @@ impl PlayerShellView {
         }
 
         match key {
-            "space" | "k" => {
-                if let Some(cb) = &self.on_command {
-                    cb(PlayerCommand::TogglePause);
-                }
-            }
+            "space" | "k" => self.dispatch_command(PlayerCommand::TogglePause, cx),
             "left" => {
-                if let Some(cb) = &self.on_command {
-                    cb(PlayerCommand::SeekRelative(-5.0));
-                }
+                self.dispatch_command(PlayerCommand::SeekRelative(-DEFAULT_SEEK_STEP_SECS), cx)
             }
             "right" => {
-                if let Some(cb) = &self.on_command {
-                    cb(PlayerCommand::SeekRelative(5.0));
+                if let HoldSpeedAction::EnterTempSpeed(spd) =
+                    self.hold_speed
+                        .on_right_down(now, self.snapshot.speed, event.is_held)
+                {
+                    self.dispatch_command(PlayerCommand::SetSpeed(spd), cx);
                 }
             }
-            "m" => {
-                if let Some(cb) = &self.on_command {
-                    cb(PlayerCommand::ToggleMute);
-                }
-            }
-            "w" => {
-                self.view_state.toggle_wide();
-                cx.notify();
-            }
-            "t" => {
-                let was_fs = self.view_state.fullscreen;
-                self.view_state.toggle_window_fill();
-                if was_fs && !self.view_state.fullscreen {
-                    window.toggle_fullscreen();
-                }
-                cx.notify();
-            }
-            "f" => {
-                self.view_state.toggle_fullscreen();
-                window.toggle_fullscreen();
-                cx.notify();
-            }
-            "p" => {
-                let was_fs = self.view_state.fullscreen;
-                self.view_state.toggle_mini_ontop();
-                if was_fs && !self.view_state.fullscreen {
-                    window.toggle_fullscreen();
-                }
-                cx.notify();
-            }
+            "up" => self.dispatch_command(PlayerCommand::AdjustVolume(5.0), cx),
+            "down" => self.dispatch_command(PlayerCommand::AdjustVolume(-5.0), cx),
+            "m" => self.dispatch_command(PlayerCommand::ToggleMute, cx),
+            "c" => self.dispatch_command(
+                PlayerCommand::SetSpeed(clamp_speed(self.snapshot.speed + 0.25)),
+                cx,
+            ),
+            "x" => self.dispatch_command(
+                PlayerCommand::SetSpeed(clamp_speed(self.snapshot.speed - 0.25)),
+                cx,
+            ),
+            "z" => self.dispatch_command(PlayerCommand::SetSpeed(1.0), cx),
+            "," => self.dispatch_command(PlayerCommand::FrameBackStep, cx),
+            "." => self.dispatch_command(PlayerCommand::FrameStep, cx),
+            "s" => self.dispatch_command(PlayerCommand::Screenshot, cx),
+            "w" => self.toggle_wide(cx),
+            "t" => self.toggle_window_fill(window, cx),
+            "f" => self.toggle_fullscreen(window, cx),
+            "p" => self.toggle_mini_ontop(window, cx),
             "escape" => {
-                if self.view_state.consume_escape(false, false) == EscAction::ExitFullscreen {
-                    window.toggle_fullscreen();
+                let popover_open = self.active_popover != ActivePopover::None;
+                match self.view_state.consume_escape(false, popover_open) {
+                    EscAction::ClosePopover => self.active_popover = ActivePopover::None,
+                    EscAction::ExitFullscreen => window.toggle_fullscreen(),
+                    EscAction::ExitMiniOnTop => {
+                        self.dispatch_command(PlayerCommand::SetMiniOnTop(false), cx);
+                    }
+                    _ => {}
                 }
                 cx.notify();
             }
             _ => {}
+        }
+    }
+
+    fn handle_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key.as_str() == "right" {
+            match self.hold_speed.on_right_up() {
+                HoldSpeedAction::RestoreSpeed(spd) => {
+                    self.dispatch_command(PlayerCommand::SetSpeed(spd), cx);
+                }
+                HoldSpeedAction::SeekForward(secs) => {
+                    self.dispatch_command(PlayerCommand::SeekRelative(secs), cx);
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -182,6 +420,7 @@ impl Drop for PlayerShellView {
 impl Render for PlayerShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.draws += 1;
+        let now = Instant::now();
         let vp = window.viewport_size();
         let scale = window.scale_factor();
         let vp_w = f32::from(vp.width);
@@ -193,6 +432,11 @@ impl Render for PlayerShellView {
         let glass_hud = self.view_state.uses_video_glass_hud();
         let sidebar_docked = self.view_state.is_sidebar_docked(vp_w);
         let drawer_visible = !sidebar_docked && self.view_state.drawer_open;
+        let pinned_hud =
+            drawer_visible || self.active_popover != ActivePopover::None || self.timeline_hovered;
+        let hud_visible =
+            self.hud_auto_hide
+                .is_hud_visible(now, glass_hud, self.snapshot.paused, pinned_hud);
 
         let (vx, vy, vw, vh) = if glass_hud {
             (0.0, 0.0, vw_px, vh_px)
@@ -203,7 +447,7 @@ impl Render for PlayerShellView {
             } else {
                 0.0
             };
-            let bottom = BOTTOM_BAR_HEIGHT_PX * scale;
+            let bottom = (BOTTOM_BAR_HEIGHT_PX + DANMAKU_BAR_HEIGHT_PX) * scale;
             (
                 0.0,
                 top,
@@ -220,8 +464,10 @@ impl Render for PlayerShellView {
             }
         }
 
+        // Strict zero-cost rule: when HUD auto-hides in fullscreen/window-fill, `blur_rects`
+        // is empty so the Dual-Kawase blur pass executes 0 GPU work.
         let mut blur_rects = Vec::new();
-        if self.blur_enabled && self.hud_visible {
+        if self.blur_enabled && hud_visible {
             if glass_hud {
                 blur_rects.push(GlassBlurRect {
                     rect: [0.0, 0.0, vw_px, TOP_BAR_HEIGHT_PX * scale],
@@ -268,76 +514,91 @@ impl Render for PlayerShellView {
         );
 
         let theme = ThemeTokens::for_mode(self.theme_mode);
-        let hud_text_primary = if glass_hud {
-            rgba(GlassTokens::TEXT_PRIMARY)
-        } else {
-            rgba(theme.text_primary)
-        };
-        let hud_text_secondary = if glass_hud {
-            rgba(GlassTokens::TEXT_SECONDARY)
-        } else {
-            rgba(theme.text_secondary)
-        };
-        let hud_accent = if glass_hud {
-            rgba(GlassTokens::ACCENT)
-        } else {
-            rgba(theme.accent_primary)
-        };
-        let bar_bg = if glass_hud && self.blur_enabled {
-            rgba(0x0000_0000)
-        } else if glass_hud {
-            rgba(0x1012_18CC)
-        } else {
-            rgba(theme.bg_window)
-        };
         let border = rgba(theme.border_subtle);
         let active_tab_label = match self.view_state.active_tab {
-            SidebarTab::Playlist => "选集（同目录自动聚合）",
-            SidebarTab::Danmaku => "弹幕（osd-overlay 无冲突层）",
-            SidebarTab::Enhance => "增强（着色器 / 插帧 / HDR）",
+            SidebarTab::Playlist => "选集（同目录自动聚合 · Phase 3）",
+            SidebarTab::Danmaku => "弹幕（osd-overlay 无冲突层 · Phase 3）",
+            SidebarTab::Enhance => "增强（着色器 / 插帧 / HDR · Phase 3）",
+        };
+        let bar_w_logical = if glass_hud {
+            (vp_w - 48.0).max(120.0)
+        } else if sidebar_docked {
+            (vp_w - SIDEBAR_WIDTH_PX).max(120.0)
+        } else {
+            vp_w.max(120.0)
+        };
+
+        let osd_text = if self.hold_speed.is_holding_temp_speed() {
+            Some("» 2.0x 临时倍速".to_string())
+        } else {
+            self.osd_toast
+                .as_ref()
+                .filter(|(_, exp)| now < *exp)
+                .map(|(msg, _)| msg.clone())
         };
 
         div()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_key_up(cx.listener(Self::handle_key_up))
+            .on_mouse_move(cx.listener(|v, _: &MouseMoveEvent, _, cx| {
+                v.hud_auto_hide.bump(Instant::now());
+                if v.view_state.uses_video_glass_hud() {
+                    cx.notify();
+                }
+            }))
             .size_full()
             .relative()
-            .text_color(hud_text_primary)
-            .when(self.hud_visible, |root| {
-                root.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(TOP_BAR_HEIGHT_PX))
-                        .bg(bar_bg)
-                        .when(!glass_hud, |d| d.border_b_1().border_color(border))
-                        .px_4()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().text_sm().child(self.media_title.clone()))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(hud_text_secondary)
-                                        .child(self.adapter_name.clone()),
-                                ),
-                        )
-                        .child(div().text_xs().text_color(hud_accent).child(
-                            if glass_hud && self.blur_enabled {
-                                "E3-V2 · 毛玻璃开"
-                            } else {
-                                "E3-V2 · 实色表层"
-                            },
-                        )),
-                )
+            // Video interactive surface: double-click toggles fullscreen, click closes popover
+            .child(
+                div()
+                    .id("video-canvas-surface")
+                    .absolute()
+                    .top(px(if glass_hud { 0.0 } else { TOP_BAR_HEIGHT_PX }))
+                    .left_0()
+                    .right(px(if sidebar_docked { SIDEBAR_WIDTH_PX } else { 0.0 }))
+                    .bottom(px(if glass_hud {
+                        0.0
+                    } else {
+                        BOTTOM_BAR_HEIGHT_PX + DANMAKU_BAR_HEIGHT_PX
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, ev: &MouseDownEvent, window, cx| {
+                            v.hud_auto_hide.bump(Instant::now());
+                            if v.active_popover != ActivePopover::None {
+                                v.active_popover = ActivePopover::None;
+                                cx.notify();
+                            }
+                            if ev.click_count == 2 {
+                                v.toggle_fullscreen(window, cx);
+                            }
+                        }),
+                    )
+                    .when(!self.snapshot.has_media, |canvas| {
+                        canvas
+                            .bg(rgba(theme.bg_video))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .text_color(rgba(GlassTokens::TEXT_PRIMARY))
+                                    .child("Loomplay"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(GlassTokens::TEXT_SECONDARY))
+                                    .child("通过命令行传入视频路径即可播放（支持 W / T / F / P / Space / 长按 →）"),
+                            )
+                    }),
+            )
+            .when(hud_visible, |root| {
+                root.child(render_top_bar(self, window, cx, glass_hud, sidebar_docked))
             })
             .when(sidebar_docked || drawer_visible, |root| {
                 let panel_bg = if drawer_visible && self.blur_enabled {
@@ -372,49 +633,75 @@ impl Render for PlayerShellView {
                         .gap_2()
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
                                 .text_xs()
-                                .text_color(panel_accent)
-                                .child("选集  |  弹幕  |  增强"),
+                                .child(
+                                    div()
+                                        .id("tab-playlist")
+                                        .cursor_pointer()
+                                        .text_color(if self.view_state.active_tab == SidebarTab::Playlist {
+                                            panel_accent
+                                        } else {
+                                            panel_text
+                                        })
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.view_state.active_tab = SidebarTab::Playlist;
+                                            cx.notify();
+                                        }))
+                                        .child("选集"),
+                                )
+                                .child(
+                                    div()
+                                        .id("tab-danmaku")
+                                        .cursor_pointer()
+                                        .text_color(if self.view_state.active_tab == SidebarTab::Danmaku {
+                                            panel_accent
+                                        } else {
+                                            panel_text
+                                        })
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.view_state.active_tab = SidebarTab::Danmaku;
+                                            cx.notify();
+                                        }))
+                                        .child("弹幕"),
+                                )
+                                .child(
+                                    div()
+                                        .id("tab-enhance")
+                                        .cursor_pointer()
+                                        .text_color(if self.view_state.active_tab == SidebarTab::Enhance {
+                                            panel_accent
+                                        } else {
+                                            panel_text
+                                        })
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.view_state.active_tab = SidebarTab::Enhance;
+                                            cx.notify();
+                                        }))
+                                        .child("增强"),
+                                ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(panel_text)
-                                .child(active_tab_label),
-                        ),
+                        .child(div().text_xs().text_color(panel_text).child(active_tab_label)),
                 )
             })
-            .when(self.hud_visible, |root| {
-                root.child(
-                    div()
-                        .absolute()
-                        .bottom(if glass_hud { px(16.0) } else { px(0.0) })
-                        .left(if glass_hud { px(24.0) } else { px(0.0) })
-                        .right(if glass_hud {
-                            px(24.0)
-                        } else if sidebar_docked {
-                            px(SIDEBAR_WIDTH_PX)
-                        } else {
-                            px(0.0)
-                        })
-                        .h(px(BOTTOM_BAR_HEIGHT_PX))
-                        .when(glass_hud && !self.blur_enabled, |d| {
-                            d.rounded(px(12.0)).border_1().border_color(border)
-                        })
-                        .when(!glass_hud, |d| d.border_t_1().border_color(border))
-                        .bg(bar_bg)
-                        .px_4()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_xs().child("▶ 播放  |  弹幕开"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(hud_text_secondary)
-                                .child("增强  字幕  音轨  倍速  音量  全屏"),
-                        ),
-                )
+            .when(hud_visible, |root| {
+                root.child(render_bottom_controls(
+                    self,
+                    cx,
+                    glass_hud,
+                    sidebar_docked,
+                    bar_w_logical,
+                ))
             })
+            .when(!glass_hud, |root| {
+                root.child(render_danmaku_bar(self, sidebar_docked))
+            })
+            .when_some(
+                render_active_popover(self, cx, glass_hud, sidebar_docked),
+                |root, pop| root.child(pop),
+            )
+            .when_some(osd_text, |root, msg| root.child(render_osd_toast(&msg)))
     }
 }
