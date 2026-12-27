@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main, 'stage/**']
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check workspace presence
+        id: ws
+        shell: pwsh
+        run: |
+          $hasWs = Test-Path -LiteralPath "Cargo.toml"
+          "has_workspace=$hasWs" >> $env:GITHUB_OUTPUT
+
+      - name: Install pinned Rust toolchain
+        if: steps.ws.outputs.has_workspace == 'True'
+        shell: pwsh
+        run: |
+          rustup toolchain install --no-self-update
+          rustc -vV
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.ws.outputs.has_workspace == 'True'
+        with:
+          key: x86_64-pc-windows-msvc
+          cache-bin: false
+
+      - name: Check formatting
+        if: steps.ws.outputs.has_workspace == 'True'
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: Enforce INV-01 (zero gpui in headless crates)
+        if: steps.ws.outputs.has_workspace == 'True'
+        shell: pwsh
+        run: |
+          $crates = @("loom-player-core", "loom-mpv")
+          foreach ($c in $crates) {
+            if (Test-Path -LiteralPath "crates/$c/Cargo.toml") {
+              $tree = cargo tree --locked -p $c 2>&1 | Out-String
+              if ($tree -match '\bgpui\b') {
+                Write-Error "INV-01 violation: $c depends on gpui!"
+                exit 1
+              }
+            }
+          }
+
+      - name: Clippy
+        if: steps.ws.outputs.has_workspace == 'True'
+        shell: pwsh
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Unit tests
+        if: steps.ws.outputs.has_workspace == 'True'
+        shell: pwsh
+        run: cargo test --locked --workspace
+
+      - name: Build workspace
+        if: steps.ws.outputs.has_workspace == 'True'
+        shell: pwsh
+        run: cargo build --locked --workspace
+
+  gate:
+    name: CI gate
+    needs: [windows]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require Windows checks
+        env:
+          WIN_RESULT: ${{ needs.windows.result }}
+        run: test "$WIN_RESULT" = success
