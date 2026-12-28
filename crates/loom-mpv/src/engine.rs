@@ -10,6 +10,7 @@ use crate::mailbox::{MailboxStats, VideoMailbox};
 use crate::mpv_ffi::{MPV_RENDER_RENDERER_GPU_NEXT, MpvApi, MpvHandle, MpvRenderContext};
 use anyhow::{Context, Result};
 use loom_player_core::presets::{HdrToneMappingPreset, InterpolationPreset, UpscalerPreset};
+use serde::Deserialize;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -69,6 +70,19 @@ impl RenderSignal {
 unsafe extern "C" fn on_mpv_update_callback(ctx: *mut std::ffi::c_void) {
     let sig = unsafe { &*(ctx as *const RenderSignal) };
     sig.notify();
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct MediaTrack {
+    pub id: i64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub selected: bool,
+    #[serde(default)]
+    pub external: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -336,6 +350,81 @@ impl MpvEngine {
 
     pub fn screenshot_to_file(&self, path: &Path, include_subtitles: bool) -> Result<()> {
         self.mpv.screenshot_to_file(path, include_subtitles)
+    }
+
+    /// Updates the conflict-free `osd-overlay` danmaku layer (`id = 1`, `1920x1080` logical grid).
+    /// Never modifies `sid` or `secondary-sid`.
+    pub fn set_danmaku_overlay(&self, ass_events: &str) -> Result<()> {
+        self.mpv.set_osd_overlay(1, 1920, 1080, ass_events)
+    }
+
+    pub fn track_list(&self) -> Vec<MediaTrack> {
+        self.mpv
+            .get_property_string("track-list")
+            .and_then(|json| serde_json::from_str::<Vec<MediaTrack>>(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_audio_track(&self, id: Option<i64>) -> Result<()> {
+        let val = id.map_or_else(|| "no".to_string(), |v| v.to_string());
+        self.mpv.set_property_string("aid", &val)
+    }
+
+    pub fn set_primary_sub(&self, id: Option<i64>) -> Result<()> {
+        let val = id.map_or_else(|| "no".to_string(), |v| v.to_string());
+        self.mpv.set_property_string("sid", &val)
+    }
+
+    pub fn set_secondary_sub(&self, id: Option<i64>) -> Result<()> {
+        let val = id.map_or_else(|| "no".to_string(), |v| v.to_string());
+        self.mpv.set_property_string("secondary-sid", &val)
+    }
+
+    pub fn primary_sub_id(&self) -> Option<i64> {
+        self.mpv.get_property_i64("sid")
+    }
+
+    pub fn secondary_sub_id(&self) -> Option<i64> {
+        self.mpv.get_property_i64("secondary-sid")
+    }
+
+    pub fn audio_track_id(&self) -> Option<i64> {
+        self.mpv.get_property_i64("aid")
+    }
+
+    pub fn adjust_sub_delay(&self, delta_secs: f64) -> Result<f64> {
+        let cur = self.mpv.get_property_f64("sub-delay").unwrap_or(0.0);
+        let next = ((cur + delta_secs) * 10.0).round() / 10.0;
+        self.mpv
+            .set_property_string("sub-delay", &format!("{next:.1}"))?;
+        Ok(next)
+    }
+
+    pub fn set_color_eq(
+        &self,
+        brightness: i32,
+        contrast: i32,
+        saturation: i32,
+        gamma: i32,
+    ) -> Result<()> {
+        self.mpv
+            .set_property_string("brightness", &brightness.clamp(-100, 100).to_string())?;
+        self.mpv
+            .set_property_string("contrast", &contrast.clamp(-100, 100).to_string())?;
+        self.mpv
+            .set_property_string("saturation", &saturation.clamp(-100, 100).to_string())?;
+        self.mpv
+            .set_property_string("gamma", &gamma.clamp(-100, 100).to_string())
+    }
+
+    pub fn video_source_size(&self) -> Option<(u32, u32)> {
+        let w = self.mpv.get_property_i64("video-params/w")?;
+        let h = self.mpv.get_property_i64("video-params/h")?;
+        if w > 0 && h > 0 {
+            Some((w as u32, h as u32))
+        } else {
+            None
+        }
     }
 
     /// Queues a non-blocking resize of the 3-slot mailbox on the render thread.

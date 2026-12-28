@@ -11,6 +11,31 @@ pub const MPV_FORMAT_STRING: c_int = 1;
 pub const MPV_FORMAT_FLAG: c_int = 3;
 pub const MPV_FORMAT_INT64: c_int = 4;
 pub const MPV_FORMAT_DOUBLE: c_int = 5;
+pub const MPV_FORMAT_NODE_MAP: c_int = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union MpvNodeUnion {
+    pub string: *mut c_char,
+    pub flag: c_int,
+    pub int64: i64,
+    pub double_: f64,
+    pub list: *mut MpvNodeList,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MpvNode {
+    pub u: MpvNodeUnion,
+    pub format: c_int,
+}
+
+#[repr(C)]
+pub struct MpvNodeList {
+    pub num: c_int,
+    pub values: *mut MpvNode,
+    pub keys: *mut *mut c_char,
+}
 
 pub const MPV_RENDER_PARAM_INVALID: c_int = 0;
 pub const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
@@ -52,6 +77,8 @@ type FnGetPropertyString = unsafe extern "C" fn(*mut c_void, *const c_char) -> *
 type FnGetProperty = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
 type FnFree = unsafe extern "C" fn(*mut c_void);
 type FnCommand = unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int;
+type FnCommandNode = unsafe extern "C" fn(*mut c_void, *mut MpvNode, *mut MpvNode) -> c_int;
+type FnFreeNodeContents = unsafe extern "C" fn(*mut MpvNode);
 type FnErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
 type FnRenderContextCreate =
     unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut MpvRenderParam) -> c_int;
@@ -73,6 +100,8 @@ pub struct MpvApi {
     get_property: FnGetProperty,
     free: FnFree,
     command: FnCommand,
+    command_node: FnCommandNode,
+    free_node_contents: FnFreeNodeContents,
     error_string: FnErrorString,
     render_context_create: FnRenderContextCreate,
     render_context_free: FnRenderContextFree,
@@ -108,6 +137,8 @@ impl MpvApi {
                 get_property: sym!(b"mpv_get_property\0", FnGetProperty),
                 free: sym!(b"mpv_free\0", FnFree),
                 command: sym!(b"mpv_command\0", FnCommand),
+                command_node: sym!(b"mpv_command_node\0", FnCommandNode),
+                free_node_contents: sym!(b"mpv_free_node_contents\0", FnFreeNodeContents),
                 error_string: sym!(b"mpv_error_string\0", FnErrorString),
                 render_context_create: sym!(b"mpv_render_context_create\0", FnRenderContextCreate),
                 render_context_free: sym!(b"mpv_render_context_free\0", FnRenderContextFree),
@@ -242,6 +273,88 @@ impl MpvHandle {
         let rc = unsafe { (self.api.command)(self.ptr, ptrs.as_ptr()) };
         if rc < 0 {
             bail!("mpv_command({args:?}): {}", self.api.err_str(rc));
+        }
+        Ok(())
+    }
+
+    /// Sends an `osd-overlay` (`format=ass-events` or `format=none`) command via `mpv_command_node`.
+    /// Completely independent of `sid` and `secondary-sid` subtitle slots.
+    pub fn set_osd_overlay(&self, id: i64, res_x: i64, res_y: i64, ass_events: &str) -> Result<()> {
+        let format_str = if ass_events.is_empty() {
+            "none"
+        } else {
+            "ass-events"
+        };
+        let k_name = CString::new("name")?;
+        let k_id = CString::new("id")?;
+        let k_format = CString::new("format")?;
+        let k_data = CString::new("data")?;
+        let k_res_x = CString::new("res_x")?;
+        let k_res_y = CString::new("res_y")?;
+
+        let v_name = CString::new("osd-overlay")?;
+        let v_format = CString::new(format_str)?;
+        let v_data = CString::new(ass_events)?;
+
+        let mut keys = [
+            k_name.as_ptr() as *mut c_char,
+            k_id.as_ptr() as *mut c_char,
+            k_format.as_ptr() as *mut c_char,
+            k_data.as_ptr() as *mut c_char,
+            k_res_x.as_ptr() as *mut c_char,
+            k_res_y.as_ptr() as *mut c_char,
+        ];
+        let mut values = [
+            MpvNode {
+                u: MpvNodeUnion {
+                    string: v_name.as_ptr() as *mut c_char,
+                },
+                format: MPV_FORMAT_STRING,
+            },
+            MpvNode {
+                u: MpvNodeUnion { int64: id },
+                format: MPV_FORMAT_INT64,
+            },
+            MpvNode {
+                u: MpvNodeUnion {
+                    string: v_format.as_ptr() as *mut c_char,
+                },
+                format: MPV_FORMAT_STRING,
+            },
+            MpvNode {
+                u: MpvNodeUnion {
+                    string: v_data.as_ptr() as *mut c_char,
+                },
+                format: MPV_FORMAT_STRING,
+            },
+            MpvNode {
+                u: MpvNodeUnion { int64: res_x },
+                format: MPV_FORMAT_INT64,
+            },
+            MpvNode {
+                u: MpvNodeUnion { int64: res_y },
+                format: MPV_FORMAT_INT64,
+            },
+        ];
+        let mut list = MpvNodeList {
+            num: values.len() as c_int,
+            values: values.as_mut_ptr(),
+            keys: keys.as_mut_ptr(),
+        };
+        let mut args_node = MpvNode {
+            u: MpvNodeUnion {
+                list: &mut list as *mut MpvNodeList,
+            },
+            format: MPV_FORMAT_NODE_MAP,
+        };
+        let mut result_node = MpvNode {
+            u: MpvNodeUnion { int64: 0 },
+            format: MPV_FORMAT_NONE,
+        };
+        let rc = unsafe { (self.api.command_node)(self.ptr, &mut args_node, &mut result_node) };
+        unsafe { (self.api.free_node_contents)(&mut result_node) };
+        if rc < 0 {
+            bail!("mpv_command_node(osd-overlay): {}", self.api.err_str(rc));
         }
         Ok(())
     }
