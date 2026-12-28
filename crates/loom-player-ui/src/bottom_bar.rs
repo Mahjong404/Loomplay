@@ -7,7 +7,10 @@ use crate::shell::{
     SIDEBAR_WIDTH_PX,
 };
 use crate::tokens::{GlassTokens, ThemeTokens};
-use gpui::{Context, IntoElement, MouseButton, MouseDownEvent, div, prelude::*, px, rgba};
+use gpui::{
+    Context, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, div, img, prelude::*, px,
+    rgba,
+};
 use loom_player_core::playback::{format_time_readout, format_time_secs};
 use loom_player_core::view_state::{BaseLayout, EffectiveMode, SidebarTab};
 
@@ -142,6 +145,13 @@ pub fn render_bottom_controls(
                 .cursor_pointer()
                 .on_hover(cx.listener(|v, hovered: &bool, _, cx| {
                     v.set_timeline_hovered(*hovered, cx);
+                }))
+                .on_mouse_move(cx.listener(move |v, ev: &MouseMoveEvent, _, cx| {
+                    if duration_secs > 0.0 && v.timeline_hovered() {
+                        let raw_x = f32::from(ev.position.x);
+                        let ratio = ((raw_x - bar_left_x) / track_w).clamp(0.0, 1.0);
+                        v.update_timeline_hover_pos(raw_x, f64::from(ratio) * duration_secs, cx);
+                    }
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -825,6 +835,46 @@ pub fn render_active_popover(
     }
 
     Some(panel)
+}
+
+pub fn render_hover_thumb_preview(
+    view: &PlayerShellView,
+    glass_hud: bool,
+) -> Option<impl IntoElement> {
+    let (cursor_x, secs, thumb) = view.hover_seek_preview()?;
+    let card_w = 168.0f32;
+    let left_px = (cursor_x - card_w * 0.5).max(16.0);
+    let bottom_px = if glass_hud {
+        16.0 + BOTTOM_BAR_HEIGHT_PX + 10.0
+    } else {
+        DANMAKU_BAR_HEIGHT_PX + BOTTOM_BAR_HEIGHT_PX + 10.0
+    };
+    Some(
+        div()
+            .id("seek-hover-preview")
+            .absolute()
+            .left(px(left_px))
+            .bottom(px(bottom_px))
+            .w(px(card_w))
+            .rounded(px(8.0))
+            .bg(rgba(0x1012_18EB))
+            .border_1()
+            .border_color(rgba(0xFFFF_FF28))
+            .p_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .when_some(thumb, |card, image| {
+                card.child(img(image).w(px(160.0)).h(px(90.0)).rounded(px(5.0)))
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(GlassTokens::TEXT_PRIMARY))
+                    .child(format_time_secs(secs)),
+            ),
+    )
 }
 
 pub fn render_osd_toast(text: &str) -> impl IntoElement {

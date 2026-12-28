@@ -13,8 +13,8 @@ use crate::state::{
 use crate::tokens::{GlassTokens, ThemeMode, ThemeTokens};
 use crate::top_bar::render_top_bar;
 use gpui::{
-    Context, ExternalPaths, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Window, div, prelude::*, px, rgba,
+    Context, ExternalPaths, FocusHandle, Image, ImageFormat, KeyDownEvent, KeyUpEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Window, div, prelude::*, px, rgba,
 };
 use gpui_renderer_d3d11::video_layer::{
     self, AcquireFrameFn, GlassBlurRect, OnPresentedFn, VideoFrameState,
@@ -39,6 +39,7 @@ pub const DANMAKU_BAR_HEIGHT_PX: f32 = 44.0;
 const OSD_TOAST_DURATION: Duration = Duration::from_millis(1400);
 
 pub type OnVideoResizeFn = Arc<dyn Fn(u32, u32) + Send + Sync>;
+pub type OnRequestThumbnailFn = Arc<dyn Fn(f64) -> Option<Arc<Vec<u8>>> + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlayerCommand {
@@ -78,6 +79,7 @@ pub enum PlayerCommand {
     SkipOutroNow,
     ToggleAutoSkip,
     SetGpuPreference(GpuPreference),
+    SetTheme(ThemeMode),
     ContinueWatching(PathBuf, f64),
 }
 
@@ -106,6 +108,7 @@ pub struct PlayerShellConfig {
     pub on_presented: Option<OnPresentedFn>,
     pub on_video_resize: Option<OnVideoResizeFn>,
     pub on_command: Option<OnCommandFn>,
+    pub on_request_thumbnail: Option<OnRequestThumbnailFn>,
 }
 
 pub struct PlayerShellView {
@@ -128,6 +131,7 @@ pub struct PlayerShellView {
     active_popover: ActivePopover,
     show_remaining_time: bool,
     timeline_hovered: bool,
+    hover_seek_preview: Option<(f32, f64, Option<Arc<Image>>)>,
     hud_auto_hide: HudAutoHide,
     hold_speed: HoldSpeedController,
     osd_toast: Option<(String, Instant)>,
@@ -135,6 +139,7 @@ pub struct PlayerShellView {
     on_presented: Option<OnPresentedFn>,
     on_video_resize: Option<OnVideoResizeFn>,
     on_command: Option<OnCommandFn>,
+    on_request_thumbnail: Option<OnRequestThumbnailFn>,
     last_video_px: [u32; 2],
     last_viewport_w: f32,
     draws: u64,
@@ -166,6 +171,7 @@ impl PlayerShellView {
             active_popover: ActivePopover::None,
             show_remaining_time: false,
             timeline_hovered: false,
+            hover_seek_preview: None,
             hud_auto_hide: HudAutoHide::default(),
             hold_speed: HoldSpeedController::default(),
             osd_toast: None,
@@ -173,6 +179,7 @@ impl PlayerShellView {
             on_presented: config.on_presented,
             on_video_resize: config.on_video_resize,
             on_command: config.on_command,
+            on_request_thumbnail: config.on_request_thumbnail,
             last_video_px: [0, 0],
             last_viewport_w: 1280.0,
             draws: 0,
@@ -250,6 +257,21 @@ impl PlayerShellView {
 
     pub fn timeline_hovered(&self) -> bool {
         self.timeline_hovered
+    }
+
+    pub fn hover_seek_preview(&self) -> Option<(f32, f64, Option<Arc<Image>>)> {
+        self.hover_seek_preview.clone()
+    }
+
+    pub fn update_timeline_hover_pos(&mut self, x_px: f32, secs: f64, cx: &mut Context<Self>) {
+        let img = self
+            .on_request_thumbnail
+            .as_ref()
+            .and_then(|f| f(secs))
+            .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, (*bytes).clone())));
+        self.hover_seek_preview = Some((x_px, secs, img));
+        self.hud_auto_hide.bump(Instant::now());
+        cx.notify();
     }
 
     pub fn last_video_px(&self) -> [u32; 2] {
@@ -404,7 +426,7 @@ impl PlayerShellView {
             ThemeMode::Dark => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
         };
-        cx.notify();
+        self.dispatch_command(PlayerCommand::SetTheme(self.theme_mode), cx);
     }
 
     pub fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
@@ -421,6 +443,9 @@ impl PlayerShellView {
     pub fn set_timeline_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if self.timeline_hovered != hovered {
             self.timeline_hovered = hovered;
+            if !hovered {
+                self.hover_seek_preview = None;
+            }
             self.hud_auto_hide.bump(Instant::now());
             cx.notify();
         }
@@ -867,6 +892,10 @@ impl Render for PlayerShellView {
             .when(!glass_hud, |root| {
                 root.child(render_danmaku_bar(self, cx, sidebar_docked))
             })
+            .when_some(
+                crate::bottom_bar::render_hover_thumb_preview(self, glass_hud),
+                |root, card| root.child(card),
+            )
             .when_some(render_skip_capsule(self, cx, glass_hud), |root, cap| {
                 root.child(cap)
             })

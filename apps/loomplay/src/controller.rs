@@ -2,6 +2,7 @@
 //! `DanmakuScheduler` (`osd-overlay`), same-directory playlist, and skip/completion rules.
 
 use loom_mpv::engine::MpvEngine;
+use loom_mpv::thumbnail::ThumbnailService;
 use loom_mpv::window_win32::{
     SavedWindowRect, apply_mini_ontop, pick_danmaku_file_dialog, pick_folder_dialog,
     pick_subtitle_file_dialog, pick_video_file_dialog,
@@ -17,10 +18,12 @@ use loom_player_core::playback::PlaybackSnapshot;
 use loom_player_core::playlist::{
     ExternalFileKind, classify_external_file, is_supported_video, scan_directory_episodes,
 };
+use loom_player_core::settings::{Settings, ThemePreference};
 use loom_player_ui::shell::PlayerCommand;
 use loom_player_ui::state::{
     ContinueWatchingHint, DanmakuUiState, EnhanceUiState, EpisodeEntry, TrackItem, TrackState,
 };
+use loom_player_ui::tokens::ThemeMode;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,8 +42,11 @@ pub struct UiSyncBundle {
 pub struct PlayerController {
     pub data_root: PathBuf,
     pub shaders_dir: PathBuf,
+    pub settings_path: PathBuf,
+    pub settings: Settings,
     pub history_path: PathBuf,
     pub history: HistoryStore,
+    pub thumbnails: ThumbnailService,
     pub episodes: Vec<PathBuf>,
     pub current_episode: Option<PathBuf>,
     pub auto_next: bool,
@@ -56,31 +62,54 @@ pub struct PlayerController {
 }
 
 impl PlayerController {
-    pub fn new(data_root: PathBuf, shaders_dir: PathBuf, adapter_luid: String) -> Self {
+    pub fn new(
+        data_root: PathBuf,
+        shaders_dir: PathBuf,
+        adapter_luid: String,
+        settings: Settings,
+    ) -> Self {
+        let settings_path = data_root.join("settings.toml");
         let history_path = data_root.join("history.json");
         let history = HistoryStore::load_or_default(&history_path).unwrap_or_default();
         let enhance = EnhanceUiState {
             adapter_luid,
+            gpu_preference: settings.gpu_preference,
+            auto_skip: settings.auto_skip_intervals,
             ..Default::default()
         };
+        let auto_next = settings.auto_next;
+        let danmaku_settings = settings.danmaku.clone();
+        let screenshot_include_subtitles = settings.screenshot_include_subtitles;
         Self {
             data_root,
             shaders_dir,
+            settings_path,
+            settings,
             history_path,
             history,
+            thumbnails: ThumbnailService::default(),
             episodes: Vec::new(),
             current_episode: None,
-            auto_next: true,
+            auto_next,
             auto_skip_guard: AutoSkipGuard::default(),
             danmaku: DanmakuScheduler::default(),
-            danmaku_settings: DanmakuSettings::default(),
+            danmaku_settings,
             danmaku_source_label: None,
             last_danmaku_payload: String::new(),
             enhance,
             saved_mini_rect: None,
             sub_delay_secs: 0.0,
-            screenshot_include_subtitles: false,
+            screenshot_include_subtitles,
         }
+    }
+
+    pub fn persist_settings(&self) {
+        let _ = self.settings.save_atomic(&self.settings_path);
+    }
+
+    pub fn request_thumbnail(&self, secs: f64) -> Option<Arc<Vec<u8>>> {
+        let path = self.current_episode.as_ref()?;
+        self.thumbnails.lookup_or_request(path, secs)
     }
 
     pub fn continue_watching_hint(&self) -> Option<ContinueWatchingHint> {
@@ -537,6 +566,8 @@ pub fn dispatch_controller_command(
         PlayerCommand::ToggleAutoNext => {
             let mut c = ctrl.lock().unwrap();
             c.auto_next = !c.auto_next;
+            c.settings.auto_next = c.auto_next;
+            c.persist_settings();
         }
         PlayerCommand::LoadDanmakuDialog => {
             let eng = engine.clone();
@@ -549,7 +580,9 @@ pub fn dispatch_controller_command(
         }
         PlayerCommand::UpdateDanmakuSettings(cfg) => {
             let mut c = ctrl.lock().unwrap();
-            c.danmaku_settings = cfg;
+            c.danmaku_settings = cfg.clone();
+            c.settings.danmaku = cfg;
+            c.persist_settings();
             c.last_danmaku_payload.clear();
             c.tick_danmaku(engine);
         }
@@ -628,11 +661,23 @@ pub fn dispatch_controller_command(
         PlayerCommand::ToggleAutoSkip => {
             let mut c = ctrl.lock().unwrap();
             c.enhance.auto_skip = !c.enhance.auto_skip;
+            c.settings.auto_skip_intervals = c.enhance.auto_skip;
+            c.persist_settings();
         }
         PlayerCommand::SetGpuPreference(pref) => {
             let mut c = ctrl.lock().unwrap();
             c.enhance.gpu_preference = pref;
             c.enhance.gpu_restart_hint = true;
+            c.settings.gpu_preference = pref;
+            c.persist_settings();
+        }
+        PlayerCommand::SetTheme(mode) => {
+            let mut c = ctrl.lock().unwrap();
+            c.settings.theme = match mode {
+                ThemeMode::Dark => ThemePreference::Dark,
+                ThemeMode::Light => ThemePreference::Light,
+            };
+            c.persist_settings();
         }
     }
 }

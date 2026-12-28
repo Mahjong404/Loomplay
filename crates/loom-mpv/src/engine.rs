@@ -94,6 +94,7 @@ pub struct MpvEngineConfig {
     pub hwdec: String,
     pub audio_enabled: bool,
     pub shader_cache_enabled: bool,
+    pub allow_user_mpv_conf: bool,
     pub log_file: Option<PathBuf>,
 }
 
@@ -128,6 +129,11 @@ impl MpvEngine {
         let mpv = Arc::new(MpvHandle::new(api.clone())?);
         mpv.set_option_string("config", "no")?;
         mpv.set_option_string("config-dir", &config.data_root.to_string_lossy())?;
+        // Optional isolated `<data_root>/mpv.conf` passthrough applied BEFORE locking safety options.
+        let user_mpv_conf = config.data_root.join("mpv.conf");
+        if config.allow_user_mpv_conf && user_mpv_conf.is_file() {
+            let _ = mpv.set_option_string("include", &user_mpv_conf.to_string_lossy());
+        }
         mpv.set_option_string("load-scripts", "no")?;
         mpv.set_option_string("osc", "no")?;
         mpv.set_option_string("osd-bar", "no")?;

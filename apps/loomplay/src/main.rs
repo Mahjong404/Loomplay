@@ -18,8 +18,11 @@ use loom_mpv::dxgi::{create_factory, select_adapter};
 use loom_mpv::engine::{MpvEngine, MpvEngineConfig};
 use loom_mpv::window_win32::monitor_refresh_hz;
 use loom_player_core::presets::{GpuPreference, InterpolationPreset, UpscalerPreset};
+use loom_player_core::settings::{Settings, ThemePreference};
 use loom_player_core::view_state::ViewState;
-use loom_player_ui::shell::{OnCommandFn, OnVideoResizeFn, PlayerShellConfig, PlayerShellView};
+use loom_player_ui::shell::{
+    OnCommandFn, OnRequestThumbnailFn, OnVideoResizeFn, PlayerShellConfig, PlayerShellView,
+};
 use loom_player_ui::tokens::ThemeMode;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
@@ -42,7 +45,7 @@ use windows::core::PCWSTR;
 struct LaunchArgs {
     media_path: Option<PathBuf>,
     adapter_substr: Option<String>,
-    gpu_preference: GpuPreference,
+    gpu_preference: Option<GpuPreference>,
     fullscreen: bool,
     blur_enabled: bool,
     audio_enabled: bool,
@@ -66,7 +69,7 @@ impl LaunchArgs {
         let mut args = Self {
             media_path: None,
             adapter_substr: None,
-            gpu_preference: GpuPreference::Auto,
+            gpu_preference: None,
             fullscreen: false,
             blur_enabled: true,
             audio_enabled: true,
@@ -90,11 +93,11 @@ impl LaunchArgs {
                 "--adapter" => args.adapter_substr = it.next(),
                 "--gpu" => {
                     if let Some(val) = it.next() {
-                        args.gpu_preference = match val.to_ascii_lowercase().as_str() {
+                        args.gpu_preference = Some(match val.to_ascii_lowercase().as_str() {
                             "discrete" | "dgpu" => GpuPreference::Discrete,
                             "integrated" | "igpu" => GpuPreference::Integrated,
                             _ => GpuPreference::Auto,
-                        };
+                        });
                     }
                 }
                 "--fullscreen" => args.fullscreen = true,
@@ -244,13 +247,12 @@ fn main() -> Result<()> {
     let t_launch = Instant::now();
     let args = LaunchArgs::parse();
     let data_root = resolve_data_root(args.data_root.clone());
+    let settings = Settings::load_or_default(&data_root.join("settings.toml")).unwrap_or_default();
+    let effective_gpu_pref = args.gpu_preference.unwrap_or(settings.gpu_preference);
     let dll_path = resolve_libmpv_dll(args.dll_path.clone())?;
     let factory = create_factory()?;
-    let (adapter_info, _adapter) = select_adapter(
-        &factory,
-        args.gpu_preference,
-        args.adapter_substr.as_deref(),
-    )?;
+    let (adapter_info, _adapter) =
+        select_adapter(&factory, effective_gpu_pref, args.adapter_substr.as_deref())?;
 
     video_layer::set_preferred_adapter_luid(adapter_info.luid_low, adapter_info.luid_high);
     video_layer::set_topmost_composition(false);
@@ -315,6 +317,7 @@ fn main() -> Result<()> {
                             hwdec: args.hwdec.clone(),
                             audio_enabled: args.audio_enabled,
                             shader_cache_enabled: args.shader_cache_enabled,
+                            allow_user_mpv_conf: settings.allow_user_mpv_conf,
                             log_file: Some(log_path.clone()),
                         },
                         &consumer_dev,
@@ -326,10 +329,15 @@ fn main() -> Result<()> {
                     .shaders_dir
                     .clone()
                     .unwrap_or_else(|| data_root.join("shaders"));
+                let initial_theme = match settings.theme {
+                    ThemePreference::Dark => ThemeMode::Dark,
+                    ThemePreference::Light => ThemeMode::Light,
+                };
                 let ctrl = Arc::new(Mutex::new(PlayerController::new(
                     data_root.clone(),
                     shaders_dir.clone(),
                     adapter_luid_hex.clone(),
+                    settings,
                 )));
 
                 let _ = engine.apply_interpolation(args.interpolation);
@@ -412,6 +420,10 @@ fn main() -> Result<()> {
                 })
                 .detach();
 
+                let ctrl_thumb = ctrl.clone();
+                let on_request_thumbnail: OnRequestThumbnailFn =
+                    Arc::new(move |secs| ctrl_thumb.lock().unwrap().request_thumbnail(secs));
+
                 let continue_hint = ctrl.lock().unwrap().continue_watching_hint();
                 let view = cx.new(|cx| {
                     PlayerShellView::new(
@@ -424,13 +436,14 @@ fn main() -> Result<()> {
                                 fullscreen: args.fullscreen,
                                 ..Default::default()
                             },
-                            theme_mode: ThemeMode::Dark,
+                            theme_mode: initial_theme,
                             blur_enabled: args.blur_enabled,
                             continue_watching: continue_hint,
                             acquire_frame,
                             on_presented: Some(on_presented),
                             on_video_resize: Some(on_video_resize),
                             on_command: Some(on_command),
+                            on_request_thumbnail: Some(on_request_thumbnail),
                         },
                         cx,
                     )
