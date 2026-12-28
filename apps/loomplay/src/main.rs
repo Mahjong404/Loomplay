@@ -3,9 +3,11 @@
 //! Assembles the single GPUI window (`gpui_renderer_d3d11` consumer) with the headless
 //! `loom-mpv` producer over same-LUID D3D11 3-slot Mailbox shared textures.
 
+mod controller;
 mod verify;
 
 use anyhow::{Context, Result, bail};
+use controller::{PlayerController, dispatch_controller_command};
 use gpui::{
     App, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowOptions, prelude::*, px, size,
@@ -14,19 +16,10 @@ use gpui_platform_windows::WindowsPlatform;
 use gpui_renderer_d3d11::video_layer::{self, AcquireFrameFn, OnPresentedFn};
 use loom_mpv::dxgi::{create_factory, select_adapter};
 use loom_mpv::engine::{MpvEngine, MpvEngineConfig};
-use loom_mpv::window_win32::{
-    SavedWindowRect, apply_mini_ontop, monitor_refresh_hz, pick_folder_dialog,
-    pick_video_file_dialog,
-};
-use loom_player_core::playback::PlaybackSnapshot;
-use loom_player_core::playlist::{
-    ExternalFileKind, classify_external_file, is_supported_video, scan_directory_episodes,
-};
+use loom_mpv::window_win32::monitor_refresh_hz;
 use loom_player_core::presets::{GpuPreference, InterpolationPreset, UpscalerPreset};
 use loom_player_core::view_state::ViewState;
-use loom_player_ui::shell::{
-    OnCommandFn, OnVideoResizeFn, PlayerCommand, PlayerShellConfig, PlayerShellView,
-};
+use loom_player_ui::shell::{OnCommandFn, OnVideoResizeFn, PlayerShellConfig, PlayerShellView};
 use loom_player_ui::tokens::ThemeMode;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
@@ -35,8 +28,8 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use verify::{VerifyConfig, run_verification};
+use std::time::{Duration, Instant};
+use verify::{VerifyConfig, run_phase3_coexistence, run_verification};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
 use windows::Win32::System::LibraryLoader::{
@@ -65,6 +58,7 @@ struct LaunchArgs {
     verify_secs: f64,
     verify_switches: u32,
     verify_out: Option<PathBuf>,
+    verify_phase3: bool,
 }
 
 impl LaunchArgs {
@@ -88,6 +82,7 @@ impl LaunchArgs {
             verify_secs: 6.0,
             verify_switches: 0,
             verify_out: None,
+            verify_phase3: false,
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -149,6 +144,7 @@ impl LaunchArgs {
                 "--dll" => args.dll_path = it.next().map(PathBuf::from),
                 "--root" => args.data_root = it.next().map(PathBuf::from),
                 "--verify-phase1" => args.verify_mode = it.next(),
+                "--verify-phase3" => args.verify_phase3 = true,
                 "--secs" => {
                     if let Some(v) = it.next().and_then(|s| s.parse().ok()) {
                         args.verify_secs = v;
@@ -270,6 +266,7 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| "Loomplay".to_string());
     let adapter_name = adapter_info.name.clone();
     let adapter_luid = (adapter_info.luid_low, adapter_info.luid_high);
+    let adapter_luid_hex = adapter_info.luid_hex();
 
     app.run(move |cx: &mut App| {
         let initial_bounds = Bounds::centered(None, size(px(1280.0), px(720.0)), cx);
@@ -325,25 +322,38 @@ fn main() -> Result<()> {
                     .expect("Starting MpvEngine"),
                 );
 
+                let shaders_dir = args
+                    .shaders_dir
+                    .clone()
+                    .unwrap_or_else(|| data_root.join("shaders"));
+                let ctrl = Arc::new(Mutex::new(PlayerController::new(
+                    data_root.clone(),
+                    shaders_dir.clone(),
+                    adapter_luid_hex.clone(),
+                )));
+
                 let _ = engine.apply_interpolation(args.interpolation);
                 if let Some(hz) = args.display_fps_override {
                     let _ = engine.set_display_fps(hz);
                 }
                 if args.upscaler != UpscalerPreset::None {
-                    let shaders_dir = args
-                        .shaders_dir
-                        .clone()
-                        .unwrap_or_else(|| data_root.join("shaders"));
                     let _ = engine.apply_upscaler(&args.upscaler, &shaders_dir);
+                    ctrl.lock().unwrap().enhance.upscaler = args.upscaler.clone();
                 }
-                if args.verify_mode.is_some() {
+                if args.verify_mode.is_some() || args.verify_phase3 {
                     let _ = engine.set_loop_file(true);
                 }
 
-                if let Some(media) = &args.media_path
-                    && let Err(err) = engine.load_file(media)
-                {
-                    eprintln!("[loomplay] failed to load {}: {err:#}", media.display());
+                if let Some(media) = &args.media_path {
+                    if args.verify_mode.is_some() || args.verify_phase3 {
+                        if let Err(err) = engine.load_file(media) {
+                            eprintln!("[loomplay] failed to load {}: {err:#}", media.display());
+                        }
+                    } else {
+                        ctrl.lock()
+                            .unwrap()
+                            .open_media_file(&engine, media.clone(), None);
+                    }
                 }
 
                 let first_presented_us = Arc::new(AtomicU64::new(0));
@@ -383,87 +393,9 @@ fn main() -> Result<()> {
                 });
 
                 let engine_cmd = engine.clone();
-                let data_root_cmd = data_root.clone();
-                let saved_mini_rect: Arc<Mutex<Option<SavedWindowRect>>> =
-                    Arc::new(Mutex::new(None));
-                let on_command: OnCommandFn = Arc::new(move |cmd| match cmd {
-                    PlayerCommand::TogglePause => {
-                        let _ = engine_cmd.toggle_pause();
-                    }
-                    PlayerCommand::SeekRelative(secs) => {
-                        let _ = engine_cmd.seek_relative(secs);
-                    }
-                    PlayerCommand::SeekAbsolute(secs) => {
-                        let _ = engine_cmd.seek_absolute(secs);
-                    }
-                    PlayerCommand::SetSpeed(spd) => {
-                        let _ = engine_cmd.set_speed(spd);
-                    }
-                    PlayerCommand::AdjustVolume(delta) => {
-                        let _ = engine_cmd.adjust_volume(delta);
-                    }
-                    PlayerCommand::SetVolume(vol) => {
-                        let _ = engine_cmd.set_volume(vol);
-                    }
-                    PlayerCommand::ToggleMute => {
-                        let _ = engine_cmd.toggle_mute();
-                    }
-                    PlayerCommand::FrameStep => {
-                        let _ = engine_cmd.frame_step();
-                    }
-                    PlayerCommand::FrameBackStep => {
-                        let _ = engine_cmd.frame_back_step();
-                    }
-                    PlayerCommand::Screenshot => {
-                        let shots = data_root_cmd.join("screenshots");
-                        let _ = std::fs::create_dir_all(&shots);
-                        let ts = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let out = shots.join(format!("loomplay-{ts}.png"));
-                        let _ = engine_cmd.screenshot_to_file(&out, false);
-                    }
-                    PlayerCommand::SetMiniOnTop(enable) => {
-                        let mut guard = saved_mini_rect.lock().unwrap();
-                        apply_mini_ontop(hwnd_raw, enable, &mut guard);
-                    }
-                    PlayerCommand::OpenVideoDialog => {
-                        let eng = engine_cmd.clone();
-                        std::thread::spawn(move || {
-                            if let Some(path) = pick_video_file_dialog(hwnd_raw) {
-                                let _ = eng.load_file(&path);
-                            }
-                        });
-                    }
-                    PlayerCommand::OpenFolderDialog => {
-                        let eng = engine_cmd.clone();
-                        std::thread::spawn(move || {
-                            if let Some(dir) = pick_folder_dialog(hwnd_raw)
-                                && let Ok(episodes) = scan_directory_episodes(&dir)
-                                && let Some(first) = episodes.first()
-                            {
-                                let _ = eng.load_file(first);
-                            }
-                        });
-                    }
-                    PlayerCommand::DropPaths(paths) => {
-                        for path in paths {
-                            if path.is_dir() {
-                                if let Ok(episodes) = scan_directory_episodes(&path)
-                                    && let Some(first) = episodes.first()
-                                {
-                                    let _ = engine_cmd.load_file(first);
-                                    break;
-                                }
-                            } else if is_supported_video(&path) {
-                                let _ = engine_cmd.load_file(&path);
-                                break;
-                            } else if classify_external_file(&path) == ExternalFileKind::Subtitle {
-                                let _ = engine_cmd.add_subtitle_file(&path);
-                            }
-                        }
-                    }
+                let ctrl_cmd = ctrl.clone();
+                let on_command: OnCommandFn = Arc::new(move |cmd| {
+                    dispatch_controller_command(&ctrl_cmd, &engine_cmd, hwnd_raw, cmd);
                 });
 
                 // Event-driven GPUI refresh loop (sub-ms push wakeup, zero timer polling).
@@ -480,18 +412,21 @@ fn main() -> Result<()> {
                 })
                 .detach();
 
+                let continue_hint = ctrl.lock().unwrap().continue_watching_hint();
                 let view = cx.new(|cx| {
                     PlayerShellView::new(
                         PlayerShellConfig {
                             hwnd_raw,
                             media_title,
                             adapter_name,
+                            adapter_luid: adapter_luid_hex,
                             initial_view_state: ViewState {
                                 fullscreen: args.fullscreen,
                                 ..Default::default()
                             },
                             theme_mode: ThemeMode::Dark,
                             blur_enabled: args.blur_enabled,
+                            continue_watching: continue_hint,
                             acquire_frame,
                             on_presented: Some(on_presented),
                             on_video_resize: Some(on_video_resize),
@@ -503,46 +438,81 @@ fn main() -> Result<()> {
 
                 window.focus(&view.read(cx).focus_handle().clone(), cx);
 
-                // Lightweight metadata & cross-monitor refresh-rate sync (never polls video frames).
-                if args.verify_mode.is_none() {
+                // Interactive mode: 33ms danmaku osd-overlay tick + ~200ms UI metadata/monitor Hz sync.
+                if args.verify_mode.is_none() && !args.verify_phase3 {
                     let view_sync = view.downgrade();
                     let engine_sync = engine.clone();
+                    let ctrl_sync = ctrl.clone();
                     let manual_fps = args.display_fps_override.is_some();
-                    let has_media_init = args.media_path.is_some();
                     cx.spawn(async move |cx| {
+                        let mut tick: u64 = 0;
                         loop {
-                            let monitor_hz = monitor_refresh_hz(hwnd_raw);
-                            if !manual_fps && let Some(hz) = monitor_hz {
-                                let _ = engine_sync.sync_display_fps(hz);
+                            {
+                                let mut c = ctrl_sync.lock().unwrap();
+                                c.tick_danmaku(&engine_sync);
+                                if tick.is_multiple_of(6) {
+                                    c.tick_skip_and_completion(&engine_sync);
+                                }
                             }
-                            let snap = PlaybackSnapshot {
-                                has_media: has_media_init || engine_sync.duration().is_some(),
-                                position_secs: engine_sync.playback_time().unwrap_or(0.0),
-                                duration_secs: engine_sync.duration().unwrap_or(0.0),
-                                paused: engine_sync.is_paused(),
-                                muted: engine_sync.is_muted(),
-                                volume_pct: engine_sync.volume(),
-                                speed: engine_sync.speed(),
-                                hwdec: engine_sync.hwdec_current(),
-                                monitor_hz,
-                            };
-                            let updated = cx.update(|cx| {
-                                view_sync
-                                    .update(cx, |v, cx| v.update_snapshot(snap, cx))
-                                    .is_ok()
-                            });
-                            if !updated {
-                                break;
+                            if tick.is_multiple_of(6) {
+                                let monitor_hz = monitor_refresh_hz(hwnd_raw);
+                                if !manual_fps && let Some(hz) = monitor_hz {
+                                    let _ = engine_sync.sync_display_fps(hz);
+                                }
+                                let ui_sync = ctrl_sync
+                                    .lock()
+                                    .unwrap()
+                                    .build_ui_snapshots(&engine_sync, monitor_hz);
+                                let updated = cx.update(|cx| {
+                                    view_sync
+                                        .update(cx, |v, cx| {
+                                            v.sync_ui_state(
+                                                ui_sync.snapshot,
+                                                ui_sync.tracks,
+                                                ui_sync.danmaku,
+                                                ui_sync.enhance,
+                                                ui_sync.episodes,
+                                                ui_sync.current_episode,
+                                                ui_sync.auto_next,
+                                                ui_sync.media_title,
+                                                cx,
+                                            )
+                                        })
+                                        .is_ok()
+                                });
+                                if !updated {
+                                    ctrl_sync
+                                        .lock()
+                                        .unwrap()
+                                        .persist_current_episode(&engine_sync, None);
+                                    break;
+                                }
                             }
+                            tick = tick.wrapping_add(1);
                             cx.background_executor()
-                                .timer(Duration::from_millis(200))
+                                .timer(Duration::from_millis(33))
                                 .await;
                         }
                     })
                     .detach();
                 }
 
-                if let Some(mode) = args.verify_mode.clone()
+                if args.verify_phase3 {
+                    let out_path = args
+                        .verify_out
+                        .clone()
+                        .unwrap_or_else(|| data_root.join("phase3-coexistence.json"));
+                    let view_weak = view.downgrade();
+                    let engine_v = engine.clone();
+                    let root_v = data_root.clone();
+                    cx.spawn(async move |cx| {
+                        run_phase3_coexistence(
+                            cx, engine_v, view_weak, hwnd_raw, root_v, out_path, log_path,
+                        )
+                        .await;
+                    })
+                    .detach();
+                } else if let Some(mode) = args.verify_mode.clone()
                     && let Some(media_path) = args.media_path.clone()
                 {
                     let out_path = args

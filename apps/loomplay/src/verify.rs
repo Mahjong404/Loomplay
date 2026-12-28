@@ -319,3 +319,185 @@ pub async fn run_verification(
     );
     cx.update(|cx| cx.quit());
 }
+
+#[derive(Serialize)]
+pub struct Phase3CoexistenceReport {
+    pub primary_sub_before: Option<i64>,
+    pub secondary_sub_before: Option<i64>,
+    pub primary_sub_after: Option<i64>,
+    pub secondary_sub_after: Option<i64>,
+    pub danmaku_loaded: usize,
+    pub overlay_active_lines: usize,
+    pub pause_freeze_exact: bool,
+    pub frame_drops_delta: i64,
+    pub log_errors: Vec<String>,
+}
+
+/// Phase 3 coexistence gate: Primary Sub (`sid=1`) + Secondary Sub (`secondary-sid=2`) +
+/// 420 Bilibili XML danmaku via `osd-overlay` + Seek + 1.5x Speed + Pause Freeze + Live Tuning.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_phase3_coexistence(
+    cx: &mut AsyncApp,
+    engine: Arc<MpvEngine>,
+    view: WeakEntity<PlayerShellView>,
+    hwnd_raw: isize,
+    data_root: PathBuf,
+    out_path: PathBuf,
+    log_path: PathBuf,
+) {
+    use loom_player_core::danmaku::{DanmakuScheduler, DanmakuSettings, parse_bilibili_xml};
+
+    // Wait for playback to start
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && engine.playback_time().unwrap_or(0.0) <= 0.0 {
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+
+    // Create two isolated external ASS subtitles (Chinese primary + Japanese secondary)
+    let sub_dir = data_root.join("phase3-subs");
+    let _ = std::fs::create_dir_all(&sub_dir);
+    let sub1 = sub_dir.join("primary_zh.ass");
+    let sub2 = sub_dir.join("secondary_ja.ass");
+    let ass_template = |line: &str| {
+        format!(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+            [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+            Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,20,1\n\n\
+            [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+            Dialogue: 0,0:00:00.00,0:00:30.00,Default,,0,0,0,,{line}\n"
+        )
+    };
+    let _ = std::fs::write(&sub1, ass_template("主字幕：简体中文测试"));
+    let _ = std::fs::write(&sub2, ass_template("副字幕：日本語テスト"));
+    let _ = engine.add_subtitle_file(&sub1);
+    let _ = engine.add_subtitle_file(&sub2);
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    let _ = engine.set_primary_sub(Some(1));
+    let _ = engine.set_secondary_sub(Some(2));
+    cx.background_executor()
+        .timer(Duration::from_millis(200))
+        .await;
+
+    let primary_sub_before = engine.primary_sub_id();
+    let secondary_sub_before = engine.secondary_sub_id();
+
+    // Synthesize 420 dense Bilibili XML danmaku
+    let mut xml = String::from("<i>");
+    for i in 0..420 {
+        let t = (i as f64) * 0.015;
+        let mode = if i % 20 == 0 {
+            5
+        } else if i % 25 == 0 {
+            4
+        } else {
+            1
+        };
+        xml.push_str(&format!(
+            "<d p=\"{t:.2},{mode},25,16777215,0,0,0,0\">Phase3高密度弹幕 #{i}</d>"
+        ));
+    }
+    xml.push_str("</i>");
+    let items = parse_bilibili_xml(&xml);
+    let danmaku_loaded = items.len();
+    let sched = DanmakuScheduler::new(items);
+    let mut dm_cfg = DanmakuSettings {
+        anti_overlap: false,
+        area_ratio: 1.0,
+        ..Default::default()
+    };
+
+    let d0 = engine.frame_drop_count();
+    let mut overlay_active_lines = 0usize;
+
+    // 1. Live playback with 420 danmaku + speed 1.5x + live style tuning
+    let _ = engine.set_speed(1.5);
+    for step in 0..30 {
+        let pos = engine.playback_time().unwrap_or(0.0);
+        if step == 10 {
+            dm_cfg.enabled = false;
+        } else if step == 14 {
+            dm_cfg.enabled = true;
+            dm_cfg.opacity = 0.65;
+            dm_cfg.block_top = true;
+        } else if step == 20 {
+            let _ = engine.seek_absolute(5.5);
+        }
+        let payload = sched.render_ass_events(pos, &dm_cfg);
+        overlay_active_lines = overlay_active_lines.max(payload.lines().count());
+        let _ = engine.set_danmaku_overlay(&payload);
+        cx.background_executor()
+            .timer(Duration::from_millis(60))
+            .await;
+    }
+
+    // 2. Pause freeze verification
+    let _ = engine.set_paused(true);
+    cx.background_executor()
+        .timer(Duration::from_millis(200))
+        .await;
+    let p1 = engine.playback_time().unwrap_or(0.0);
+    let f1 = sched.render_ass_events(p1, &dm_cfg);
+    let _ = engine.set_danmaku_overlay(&f1);
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    let p2 = engine.playback_time().unwrap_or(0.0);
+    let f2 = sched.render_ass_events(p2, &dm_cfg);
+    let pause_freeze_exact = f1 == f2 && (p2 - p1).abs() < 0.05;
+
+    let primary_sub_after = engine.primary_sub_id();
+    let secondary_sub_after = engine.secondary_sub_id();
+    let d1 = engine.frame_drop_count();
+
+    cx.update(|cx| {
+        let _ = view.update(cx, |_, _| {
+            video_layer::set_video_frame(hwnd_raw, None);
+        });
+    });
+    engine.shutdown();
+
+    let mut log_errors = Vec::new();
+    if let Ok(txt) = std::fs::read_to_string(&log_path) {
+        for ln in txt.lines() {
+            if (ln.contains("][e][") || ln.contains("][f][")) && log_errors.len() < 10 {
+                log_errors.push(ln.trim().to_string());
+            }
+        }
+    }
+
+    let report = Phase3CoexistenceReport {
+        primary_sub_before,
+        secondary_sub_before,
+        primary_sub_after,
+        secondary_sub_after,
+        danmaku_loaded,
+        overlay_active_lines,
+        pause_freeze_exact,
+        frame_drops_delta: d1 - d0,
+        log_errors,
+    };
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(
+        &out_path,
+        serde_json::to_string_pretty(&report).unwrap_or_default(),
+    );
+    println!(
+        "[PHASE3-GATE] sub=({:?},{:?})->({:?},{:?}) dm_loaded={} max_active={} pause_freeze={} drops={} errs={}",
+        report.primary_sub_before,
+        report.secondary_sub_before,
+        report.primary_sub_after,
+        report.secondary_sub_after,
+        report.danmaku_loaded,
+        report.overlay_active_lines,
+        report.pause_freeze_exact,
+        report.frame_drops_delta,
+        report.log_errors.len()
+    );
+    cx.update(|cx| cx.quit());
+}

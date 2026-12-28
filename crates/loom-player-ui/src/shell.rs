@@ -1,9 +1,14 @@
-//! Pure GPUI single-page player shell bridging orthogonal [`ViewState`],
-//! Bilibili muscle-memory shortcuts, 2.5s HUD auto-hide, dynamic video resize,
+//! Pure GPUI single-page player shell orchestrating orthogonal [`ViewState`],
+//! three right-hand sidebars, Bilibili shortcuts, 2.5s HUD auto-hide, dynamic video resize,
 //! and `gpui_renderer_d3d11::video_layer`.
 
 use crate::bottom_bar::{
     render_active_popover, render_bottom_controls, render_danmaku_bar, render_osd_toast,
+    render_skip_capsule,
+};
+use crate::sidebar::render_sidebar;
+use crate::state::{
+    ContinueWatchingHint, DanmakuUiState, EnhanceUiState, EpisodeEntry, TrackState,
 };
 use crate::tokens::{GlassTokens, ThemeMode, ThemeTokens};
 use crate::top_bar::render_top_bar;
@@ -14,12 +19,16 @@ use gpui::{
 use gpui_renderer_d3d11::video_layer::{
     self, AcquireFrameFn, GlassBlurRect, OnPresentedFn, VideoFrameState,
 };
+use loom_player_core::danmaku::DanmakuSettings;
 use loom_player_core::playback::{
     DEFAULT_SEEK_STEP_SECS, HoldSpeedAction, HoldSpeedController, HudAutoHide, PlaybackSnapshot,
-    clamp_speed,
+    clamp_speed, format_time_secs,
+};
+use loom_player_core::presets::{
+    GpuPreference, HdrToneMappingPreset, InterpolationPreset, UpscalerPreset,
 };
 use loom_player_core::view_state::{EscAction, SidebarTab, ViewState};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,6 +56,29 @@ pub enum PlayerCommand {
     OpenVideoDialog,
     OpenFolderDialog,
     DropPaths(Vec<PathBuf>),
+    PlayEpisode(PathBuf),
+    NextEpisode,
+    PrevEpisode,
+    ToggleAutoNext,
+    LoadDanmakuDialog,
+    UpdateDanmakuSettings(DanmakuSettings),
+    SetPrimarySub(Option<i64>),
+    SetSecondarySub(Option<i64>),
+    AddSubtitleDialog,
+    AdjustSubDelay(f64),
+    SetAudioTrack(Option<i64>),
+    SetUpscaler(UpscalerPreset),
+    SetInterpolation(InterpolationPreset),
+    SetHdrToneMapping(HdrToneMappingPreset),
+    SetColorEq(i32, i32, i32, i32),
+    MarkIntroEnd,
+    MarkOutroStart,
+    ClearSkipMarkers,
+    SkipIntroNow,
+    SkipOutroNow,
+    ToggleAutoSkip,
+    SetGpuPreference(GpuPreference),
+    ContinueWatching(PathBuf, f64),
 }
 
 pub type OnCommandFn = Arc<dyn Fn(PlayerCommand) + Send + Sync>;
@@ -57,15 +89,19 @@ pub enum ActivePopover {
     None,
     Speed,
     Volume,
+    Subtitle,
+    Audio,
 }
 
 pub struct PlayerShellConfig {
     pub hwnd_raw: isize,
     pub media_title: String,
     pub adapter_name: String,
+    pub adapter_luid: String,
     pub initial_view_state: ViewState,
     pub theme_mode: ThemeMode,
     pub blur_enabled: bool,
+    pub continue_watching: Option<ContinueWatchingHint>,
     pub acquire_frame: AcquireFrameFn,
     pub on_presented: Option<OnPresentedFn>,
     pub on_video_resize: Option<OnVideoResizeFn>,
@@ -81,6 +117,14 @@ pub struct PlayerShellView {
     theme_mode: ThemeMode,
     blur_enabled: bool,
     snapshot: PlaybackSnapshot,
+    tracks: TrackState,
+    danmaku: DanmakuUiState,
+    enhance: EnhanceUiState,
+    episodes: Vec<EpisodeEntry>,
+    current_episode: Option<PathBuf>,
+    playlist_reversed: bool,
+    auto_next: bool,
+    continue_watching: Option<ContinueWatchingHint>,
     active_popover: ActivePopover,
     show_remaining_time: bool,
     timeline_hovered: bool,
@@ -98,6 +142,10 @@ pub struct PlayerShellView {
 
 impl PlayerShellView {
     pub fn new(config: PlayerShellConfig, cx: &mut Context<Self>) -> Self {
+        let enhance = EnhanceUiState {
+            adapter_luid: config.adapter_luid,
+            ..Default::default()
+        };
         Self {
             focus_handle: cx.focus_handle(),
             hwnd_raw: config.hwnd_raw,
@@ -107,6 +155,14 @@ impl PlayerShellView {
             theme_mode: config.theme_mode,
             blur_enabled: config.blur_enabled,
             snapshot: PlaybackSnapshot::default(),
+            tracks: TrackState::default(),
+            danmaku: DanmakuUiState::default(),
+            enhance,
+            episodes: Vec::new(),
+            current_episode: None,
+            playlist_reversed: false,
+            auto_next: true,
+            continue_watching: config.continue_watching,
             active_popover: ActivePopover::None,
             show_remaining_time: false,
             timeline_hovered: false,
@@ -156,6 +212,34 @@ impl PlayerShellView {
         &self.snapshot
     }
 
+    pub fn track_state(&self) -> &TrackState {
+        &self.tracks
+    }
+
+    pub fn danmaku_state(&self) -> &DanmakuUiState {
+        &self.danmaku
+    }
+
+    pub fn enhance_state(&self) -> &EnhanceUiState {
+        &self.enhance
+    }
+
+    pub fn episodes(&self) -> &[EpisodeEntry] {
+        &self.episodes
+    }
+
+    pub fn current_episode_path(&self) -> Option<&Path> {
+        self.current_episode.as_deref()
+    }
+
+    pub fn playlist_reversed(&self) -> bool {
+        self.playlist_reversed
+    }
+
+    pub fn auto_next(&self) -> bool {
+        self.auto_next
+    }
+
     pub fn active_popover(&self) -> ActivePopover {
         self.active_popover
     }
@@ -168,12 +252,27 @@ impl PlayerShellView {
         self.timeline_hovered
     }
 
+    pub fn last_video_px(&self) -> [u32; 2] {
+        self.last_video_px
+    }
+
     pub fn draws(&self) -> u64 {
         self.draws
     }
 
-    /// Periodic UI state sync (called by app's 200ms metadata task — never polls video frames).
-    pub fn update_snapshot(&mut self, next: PlaybackSnapshot, cx: &mut Context<Self>) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_ui_state(
+        &mut self,
+        next: PlaybackSnapshot,
+        tracks: TrackState,
+        danmaku: DanmakuUiState,
+        enhance: EnhanceUiState,
+        episodes: Vec<EpisodeEntry>,
+        current_episode: Option<PathBuf>,
+        auto_next: bool,
+        media_title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let now = Instant::now();
         if let HoldSpeedAction::EnterTempSpeed(spd) = self.hold_speed.check_hold(now) {
             self.dispatch_command(PlayerCommand::SetSpeed(spd), cx);
@@ -181,11 +280,21 @@ impl PlayerShellView {
         if self.osd_toast.as_ref().is_some_and(|(_, exp)| now >= *exp) {
             self.osd_toast = None;
         }
-        let changed = self.snapshot != next;
+        let stats_expanded = self.enhance.stats_expanded;
+        let gpu_restart_hint = self.enhance.gpu_restart_hint;
         self.snapshot = next;
-        if changed || self.view_state.uses_video_glass_hud() {
-            cx.notify();
+        self.tracks = tracks;
+        self.danmaku = danmaku;
+        self.enhance = enhance;
+        self.enhance.stats_expanded = stats_expanded;
+        self.enhance.gpu_restart_hint = gpu_restart_hint;
+        self.episodes = episodes;
+        self.current_episode = current_episode;
+        self.auto_next = auto_next;
+        if let Some(title) = media_title {
+            self.media_title = title;
         }
+        cx.notify();
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -240,11 +349,54 @@ impl PlayerShellView {
                     cx,
                 );
             }
-            PlayerCommand::Screenshot => {
-                self.show_toast("已保存截图", cx);
+            PlayerCommand::Screenshot => self.show_toast("已保存截图", cx),
+            PlayerCommand::SetGpuPreference(pref) => {
+                self.enhance.gpu_preference = pref;
+                self.enhance.gpu_restart_hint = true;
+                self.show_toast("GPU 偏好已保存（重启生效）", cx);
+            }
+            PlayerCommand::MarkIntroEnd => self.show_toast("已标记片头结束点", cx),
+            PlayerCommand::MarkOutroStart => self.show_toast("已标记片尾开始点", cx),
+            PlayerCommand::ClearSkipMarkers => self.show_toast("已清除跳过区间", cx),
+            PlayerCommand::UpdateDanmakuSettings(cfg) => {
+                self.danmaku.settings = cfg;
+                cx.notify();
             }
             _ => cx.notify(),
         }
+    }
+
+    pub fn set_active_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        self.view_state.active_tab = tab;
+        cx.notify();
+    }
+
+    pub fn open_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        self.hud_auto_hide.bump(Instant::now());
+        self.view_state.activate_tab(tab, self.last_viewport_w);
+        cx.notify();
+    }
+
+    pub fn toggle_danmaku_enabled(&mut self, cx: &mut Context<Self>) {
+        let mut next = self.danmaku.settings.clone();
+        next.enabled = !next.enabled;
+        let label = if next.enabled {
+            "弹幕已开启"
+        } else {
+            "弹幕已关闭"
+        };
+        self.dispatch_command(PlayerCommand::UpdateDanmakuSettings(next), cx);
+        self.show_toast(label, cx);
+    }
+
+    pub fn toggle_playlist_reversed(&mut self, cx: &mut Context<Self>) {
+        self.playlist_reversed = !self.playlist_reversed;
+        cx.notify();
+    }
+
+    pub fn toggle_stats_card(&mut self, cx: &mut Context<Self>) {
+        self.enhance.stats_expanded = !self.enhance.stats_expanded;
+        cx.notify();
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -341,6 +493,13 @@ impl PlayerShellView {
         self.hud_auto_hide.bump(now);
         let key = event.keystroke.key.as_str();
         let alt = event.keystroke.modifiers.alt;
+        let ctrl = event.keystroke.modifiers.control;
+
+        if ctrl && key == "i" {
+            self.enhance.stats_expanded = !self.enhance.stats_expanded;
+            self.open_sidebar_tab(SidebarTab::Enhance, cx);
+            return;
+        }
 
         if alt {
             let tab = match key {
@@ -372,6 +531,9 @@ impl PlayerShellView {
             "up" => self.dispatch_command(PlayerCommand::AdjustVolume(5.0), cx),
             "down" => self.dispatch_command(PlayerCommand::AdjustVolume(-5.0), cx),
             "m" => self.dispatch_command(PlayerCommand::ToggleMute, cx),
+            "d" => self.toggle_danmaku_enabled(cx),
+            "pageup" | "[" => self.dispatch_command(PlayerCommand::PrevEpisode, cx),
+            "pagedown" | "]" => self.dispatch_command(PlayerCommand::NextEpisode, cx),
             "c" => self.dispatch_command(
                 PlayerCommand::SetSpeed(clamp_speed(self.snapshot.speed + 0.25)),
                 cx,
@@ -473,8 +635,6 @@ impl Render for PlayerShellView {
             }
         }
 
-        // Strict zero-cost rule: when HUD auto-hides in fullscreen/window-fill, `blur_rects`
-        // is empty so the Dual-Kawase blur pass executes 0 GPU work.
         let mut blur_rects = Vec::new();
         if self.blur_enabled && hud_visible {
             if glass_hud {
@@ -523,12 +683,6 @@ impl Render for PlayerShellView {
         );
 
         let theme = ThemeTokens::for_mode(self.theme_mode);
-        let border = rgba(theme.border_subtle);
-        let active_tab_label = match self.view_state.active_tab {
-            SidebarTab::Playlist => "选集（同目录自动聚合 · Phase 3）",
-            SidebarTab::Danmaku => "弹幕（osd-overlay 无冲突层 · Phase 3）",
-            SidebarTab::Enhance => "增强（着色器 / 插帧 / HDR · Phase 3）",
-        };
         let bar_w_logical = if glass_hud {
             (vp_w - 48.0).max(120.0)
         } else if sidebar_docked {
@@ -539,12 +693,16 @@ impl Render for PlayerShellView {
 
         let osd_text = if self.hold_speed.is_holding_temp_speed() {
             Some("» 2.0x 临时倍速".to_string())
+        } else if self.enhance.shader_compiling {
+            Some("正在首次编译着色器（完成后自动写入缓存）…".to_string())
         } else {
             self.osd_toast
                 .as_ref()
                 .filter(|(_, exp)| now < *exp)
                 .map(|(msg, _)| msg.clone())
         };
+
+        let continue_hint = self.continue_watching.clone();
 
         div()
             .track_focus(&self.focus_handle)
@@ -564,7 +722,6 @@ impl Render for PlayerShellView {
             }))
             .size_full()
             .relative()
-            // Video interactive surface: double-click toggles fullscreen, click closes popover
             .child(
                 div()
                     .id("video-canvas-surface")
@@ -661,107 +818,42 @@ impl Render for PlayerShellView {
                                             .child("打开文件夹"),
                                     ),
                             )
+                            .when_some(continue_hint, |c, hint| {
+                                let p = hint.path.clone();
+                                let pos = hint.position_secs;
+                                c.child(
+                                    div()
+                                        .id("empty-continue-watching")
+                                        .mt_3()
+                                        .px_3()
+                                        .py(px(5.0))
+                                        .rounded(px(14.0))
+                                        .bg(rgba(0xFFFF_FF14))
+                                        .border_1()
+                                        .border_color(rgba(0xFFFF_FF24))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgba(GlassTokens::ACCENT))
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.dispatch_command(
+                                                PlayerCommand::ContinueWatching(p.clone(), pos),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(format!(
+                                            "继续观看：{} ({})",
+                                            hint.display_name,
+                                            format_time_secs(pos)
+                                        )),
+                                )
+                            })
                     }),
             )
             .when(hud_visible, |root| {
                 root.child(render_top_bar(self, window, cx, glass_hud, sidebar_docked))
             })
             .when(sidebar_docked || drawer_visible, |root| {
-                let panel_bg = if drawer_visible && self.blur_enabled {
-                    rgba(0x0000_0000)
-                } else if drawer_visible {
-                    rgba(0x1012_18CC)
-                } else {
-                    rgba(theme.bg_surface)
-                };
-                let panel_text = if drawer_visible {
-                    rgba(GlassTokens::TEXT_SECONDARY)
-                } else {
-                    rgba(theme.text_secondary)
-                };
-                let panel_accent = if drawer_visible {
-                    rgba(GlassTokens::ACCENT)
-                } else {
-                    rgba(theme.accent_primary)
-                };
-                root.child(
-                    div()
-                        .absolute()
-                        .top(px(TOP_BAR_HEIGHT_PX))
-                        .right_0()
-                        .bottom_0()
-                        .w(px(SIDEBAR_WIDTH_PX))
-                        .bg(panel_bg)
-                        .when(!drawer_visible, |d| d.border_l_1().border_color(border))
-                        .p_3()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .id("tab-playlist")
-                                        .cursor_pointer()
-                                        .text_color(
-                                            if self.view_state.active_tab == SidebarTab::Playlist {
-                                                panel_accent
-                                            } else {
-                                                panel_text
-                                            },
-                                        )
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.view_state.active_tab = SidebarTab::Playlist;
-                                            cx.notify();
-                                        }))
-                                        .child("选集"),
-                                )
-                                .child(
-                                    div()
-                                        .id("tab-danmaku")
-                                        .cursor_pointer()
-                                        .text_color(
-                                            if self.view_state.active_tab == SidebarTab::Danmaku {
-                                                panel_accent
-                                            } else {
-                                                panel_text
-                                            },
-                                        )
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.view_state.active_tab = SidebarTab::Danmaku;
-                                            cx.notify();
-                                        }))
-                                        .child("弹幕"),
-                                )
-                                .child(
-                                    div()
-                                        .id("tab-enhance")
-                                        .cursor_pointer()
-                                        .text_color(
-                                            if self.view_state.active_tab == SidebarTab::Enhance {
-                                                panel_accent
-                                            } else {
-                                                panel_text
-                                            },
-                                        )
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.view_state.active_tab = SidebarTab::Enhance;
-                                            cx.notify();
-                                        }))
-                                        .child("增强"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(panel_text)
-                                .child(active_tab_label),
-                        ),
-                )
+                root.child(render_sidebar(self, cx, drawer_visible))
             })
             .when(hud_visible, |root| {
                 root.child(render_bottom_controls(
@@ -773,7 +865,10 @@ impl Render for PlayerShellView {
                 ))
             })
             .when(!glass_hud, |root| {
-                root.child(render_danmaku_bar(self, sidebar_docked))
+                root.child(render_danmaku_bar(self, cx, sidebar_docked))
+            })
+            .when_some(render_skip_capsule(self, cx, glass_hud), |root, cap| {
+                root.child(cap)
             })
             .when_some(
                 render_active_popover(self, cx, glass_hud, sidebar_docked),

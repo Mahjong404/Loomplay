@@ -2,5 +2,7 @@
 
 pub mod bottom_bar;
 pub mod shell;
+pub mod sidebar;
+pub mod state;
 pub mod tokens;
 pub mod top_bar;

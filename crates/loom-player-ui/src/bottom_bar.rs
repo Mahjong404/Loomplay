@@ -1,5 +1,6 @@
-//! Interactive SeekTimeline (`3px -> 6px` hover expand), BottomControls bar / glass capsule,
-//! Speed & Volume inline popovers, standard-mode 44px DanmakuBar strip, and OSD Toast.
+//! Interactive SeekTimeline (`3px -> 6px` hover expand + intro/outro markers),
+//! BottomControls bar / glass capsule, Speed/Volume/Subtitle(Dual)/Audio popovers,
+//! standard-mode 44px DanmakuBar, Skip Intro/Outro capsule, and OSD Toast.
 
 use crate::shell::{
     ActivePopover, BOTTOM_BAR_HEIGHT_PX, DANMAKU_BAR_HEIGHT_PX, PlayerCommand, PlayerShellView,
@@ -7,8 +8,8 @@ use crate::shell::{
 };
 use crate::tokens::{GlassTokens, ThemeTokens};
 use gpui::{Context, IntoElement, MouseButton, MouseDownEvent, div, prelude::*, px, rgba};
-use loom_player_core::playback::format_time_readout;
-use loom_player_core::view_state::{BaseLayout, EffectiveMode};
+use loom_player_core::playback::{format_time_readout, format_time_secs};
+use loom_player_core::view_state::{BaseLayout, EffectiveMode, SidebarTab};
 
 const SPEED_OPTIONS: &[f64] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 const VOLUME_OPTIONS: &[f64] = &[150.0, 100.0, 75.0, 50.0, 25.0, 0.0];
@@ -22,6 +23,8 @@ pub fn render_bottom_controls(
 ) -> impl IntoElement {
     let theme = ThemeTokens::for_mode(view.theme_mode());
     let snap = view.snapshot();
+    let enh = view.enhance_state();
+    let dm = view.danmaku_state();
     let mode = view.view_state().effective_mode();
     let is_mini = mode == EffectiveMode::MiniOnTop;
 
@@ -80,11 +83,23 @@ pub fn render_bottom_controls(
         view.show_remaining_time(),
     );
 
+    let intro_w = enh
+        .intro_end_secs
+        .filter(|_| duration_secs > 0.0)
+        .map(|end| ((end / duration_secs).clamp(0.0, 1.0) as f32) * track_w);
+    let outro_seg = enh
+        .outro_start_secs
+        .filter(|_| duration_secs > 0.0)
+        .map(|start| {
+            let x = ((start / duration_secs).clamp(0.0, 1.0) as f32) * track_w;
+            (x, (track_w - x).max(0.0))
+        });
+
     let btn = |id: &'static str, label: String, active: bool| {
         div()
             .id(id)
             .h(px(28.0))
-            .px(px(8.0))
+            .px(px(7.0))
             .rounded(px(6.0))
             .flex()
             .items_center()
@@ -94,6 +109,8 @@ pub fn render_bottom_controls(
             .hover(move |s| s.bg(hover_bg))
             .child(label)
     };
+
+    let has_multi_ep = view.episodes().len() > 1;
 
     div()
         .id("bottom-control-bar")
@@ -114,7 +131,7 @@ pub fn render_bottom_controls(
         .flex()
         .flex_col()
         .justify_between()
-        // Interactive SeekTimeline (3px resting -> 6px hovered)
+        // Interactive SeekTimeline (3px resting -> 6px hovered, with intro/outro highlight bands)
         .child(
             div()
                 .id("seek-timeline-hit")
@@ -146,6 +163,28 @@ pub fn render_bottom_controls(
                         .rounded(px(3.0))
                         .bg(rgba(0xFFFF_FF30))
                         .relative()
+                        .when_some(intro_w, |bar, iw| {
+                            bar.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .h_full()
+                                    .w(px(iw))
+                                    .bg(rgba(0xF1BC_7788)),
+                            )
+                        })
+                        .when_some(outro_seg, |bar, (ox, ow)| {
+                            bar.child(
+                                div()
+                                    .absolute()
+                                    .left(px(ox))
+                                    .top_0()
+                                    .h_full()
+                                    .w(px(ow))
+                                    .bg(rgba(0xF1BC_7788)),
+                            )
+                        })
                         .child(div().h_full().w(px(fill_w)).rounded(px(3.0)).bg(accent)),
                 ),
         )
@@ -160,12 +199,12 @@ pub fn render_bottom_controls(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap_1()
                         .child(
                             div()
                                 .id("btn-play-pause")
                                 .h(px(28.0))
-                                .px(px(10.0))
+                                .px(px(9.0))
                                 .rounded(px(6.0))
                                 .flex()
                                 .items_center()
@@ -181,6 +220,13 @@ pub fn render_bottom_controls(
                                     "⏸ 暂停"
                                 }),
                         )
+                        .when(has_multi_ep && !is_mini, |row| {
+                            row.child(btn("btn-next-ep", "⏭".to_string(), false).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.dispatch_command(PlayerCommand::NextEpisode, cx);
+                                }),
+                            ))
+                        })
                         .child(
                             div()
                                 .id("btn-time-readout")
@@ -205,7 +251,52 @@ pub fn render_bottom_controls(
                         .items_center()
                         .gap_1()
                         .when(!is_mini, |row| {
-                            row.child(
+                            row.when(glass_hud, |r| {
+                                r.child(
+                                    btn("btn-danmaku-fs", "弹".to_string(), dm.settings.enabled)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.toggle_danmaku_enabled(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                btn(
+                                    "btn-enhance-quick",
+                                    "增强".to_string(),
+                                    view.view_state().active_tab == SidebarTab::Enhance
+                                        && (sidebar_docked || view.view_state().drawer_open),
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.open_sidebar_tab(SidebarTab::Enhance, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                btn(
+                                    "btn-subtitles",
+                                    "字幕".to_string(),
+                                    view.active_popover() == ActivePopover::Subtitle,
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.toggle_popover(ActivePopover::Subtitle, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                btn(
+                                    "btn-audio",
+                                    "音轨".to_string(),
+                                    view.active_popover() == ActivePopover::Audio,
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.toggle_popover(ActivePopover::Audio, cx);
+                                    },
+                                )),
+                            )
+                            .child(
                                 btn(
                                     "btn-speed",
                                     format!("{:.2}x", snap.speed),
@@ -221,7 +312,7 @@ pub fn render_bottom_controls(
                                 btn(
                                     "btn-volume",
                                     if snap.muted {
-                                        "🔇 静音".to_string()
+                                        "🔇".to_string()
                                     } else {
                                         format!("🔊 {:.0}%", snap.volume_pct)
                                     },
@@ -236,7 +327,7 @@ pub fn render_bottom_controls(
                             .child(
                                 btn(
                                     "btn-wide",
-                                    "宽屏".to_string(),
+                                    "宽".to_string(),
                                     view.view_state().base_layout == BaseLayout::Wide && !glass_hud,
                                 )
                                 .on_click(cx.listener(
@@ -246,16 +337,10 @@ pub fn render_bottom_controls(
                                 )),
                             )
                             .child(
-                                btn(
-                                    "btn-fill",
-                                    "铺满".to_string(),
-                                    view.view_state().window_fill,
-                                )
-                                .on_click(cx.listener(
-                                    |v, _, window, cx| {
+                                btn("btn-fill", "铺".to_string(), view.view_state().window_fill)
+                                    .on_click(cx.listener(|v, _, window, cx| {
                                         v.toggle_window_fill(window, cx);
-                                    },
-                                )),
+                                    })),
                             )
                         })
                         .child(
@@ -269,7 +354,7 @@ pub fn render_bottom_controls(
                             btn(
                                 "btn-fullscreen",
                                 if view.view_state().fullscreen {
-                                    "退出全屏".to_string()
+                                    "退出".to_string()
                                 } else {
                                     "⛶".to_string()
                                 },
@@ -285,8 +370,13 @@ pub fn render_bottom_controls(
         )
 }
 
-pub fn render_danmaku_bar(view: &PlayerShellView, sidebar_docked: bool) -> impl IntoElement {
+pub fn render_danmaku_bar(
+    view: &PlayerShellView,
+    cx: &mut Context<PlayerShellView>,
+    sidebar_docked: bool,
+) -> impl IntoElement {
     let theme = ThemeTokens::for_mode(view.theme_mode());
+    let dm = view.danmaku_state();
     let right_offset = if sidebar_docked {
         px(SIDEBAR_WIDTH_PX)
     } else {
@@ -308,8 +398,104 @@ pub fn render_danmaku_bar(view: &PlayerShellView, sidebar_docked: bool) -> impl 
         .justify_between()
         .text_xs()
         .text_color(rgba(theme.text_secondary))
-        .child("弹幕条（Phase 3 接入 osd-overlay 无冲突弹幕） · 快捷键：Space 暂停 / 长按 → 2.0x / W 宽屏 / T 铺满 / F 全屏 / P 置顶小窗")
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .id("dm-bar-toggle")
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .bg(rgba(theme.accent_selected))
+                        .text_color(if dm.settings.enabled {
+                            rgba(theme.accent_primary)
+                        } else {
+                            rgba(theme.text_secondary)
+                        })
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.toggle_danmaku_enabled(cx);
+                        }))
+                        .child(if dm.settings.enabled {
+                            "弹幕开 (D)"
+                        } else {
+                            "弹幕关 (D)"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("dm-bar-load")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.dispatch_command(PlayerCommand::LoadDanmakuDialog, cx);
+                        }))
+                        .child("加载本地弹幕"),
+                )
+                .child(format!("已载入 {} 条", dm.total_count)),
+        )
         .child(view.adapter_name().to_string())
+}
+
+pub fn render_skip_capsule(
+    view: &PlayerShellView,
+    cx: &mut Context<PlayerShellView>,
+    glass_hud: bool,
+) -> Option<impl IntoElement> {
+    let snap = view.snapshot();
+    if !snap.has_media {
+        return None;
+    }
+    let enh = view.enhance_state();
+    let in_intro = enh
+        .intro_end_secs
+        .is_some_and(|end| snap.position_secs < end && end > 1.0);
+    let in_outro = enh
+        .outro_start_secs
+        .is_some_and(|start| snap.position_secs >= start && start > 1.0);
+    if !in_intro && !in_outro {
+        return None;
+    }
+    let bottom_px = if glass_hud {
+        16.0 + BOTTOM_BAR_HEIGHT_PX + 12.0
+    } else {
+        DANMAKU_BAR_HEIGHT_PX + BOTTOM_BAR_HEIGHT_PX + 12.0
+    };
+    let label = if in_intro {
+        format!(
+            "跳过片头 ({})",
+            format_time_secs(enh.intro_end_secs.unwrap_or(0.0))
+        )
+    } else {
+        "跳过片尾".to_string()
+    };
+
+    Some(
+        div()
+            .id("skip-interval-capsule")
+            .absolute()
+            .left(px(20.0))
+            .bottom(px(bottom_px))
+            .px_3()
+            .py(px(6.0))
+            .rounded(px(14.0))
+            .bg(rgba(0x1012_18D8))
+            .border_1()
+            .border_color(rgba(0xFFFF_FF28))
+            .cursor_pointer()
+            .text_xs()
+            .text_color(rgba(GlassTokens::ACCENT))
+            .on_click(cx.listener(move |v, _, _, cx| {
+                if in_intro {
+                    v.dispatch_command(PlayerCommand::SkipIntroNow, cx);
+                } else {
+                    v.dispatch_command(PlayerCommand::SkipOutroNow, cx);
+                }
+            }))
+            .child(label),
+    )
 }
 
 pub fn render_active_popover(
@@ -335,15 +521,20 @@ pub fn render_active_popover(
         72.0
     };
     let snap = view.snapshot();
+    let tracks = view.track_state();
+    let panel_w = match pop {
+        ActivePopover::Subtitle | ActivePopover::Audio => 220.0,
+        _ => 116.0,
+    };
 
     let mut panel = div()
         .id("control-popover")
         .absolute()
         .bottom(px(bottom_px))
         .right(px(right_px))
-        .w(px(116.0))
+        .w(px(panel_w))
         .rounded(px(10.0))
-        .bg(rgba(0x1012_18E6))
+        .bg(rgba(0x1012_18EC))
         .border_1()
         .border_color(rgba(0xFFFF_FF28))
         .p_2()
@@ -427,6 +618,207 @@ pub fn render_active_popover(
                         .child(format!("{vol:.0}%"))
                         .when(active, |d| d.child("✓")),
                 );
+            }
+        }
+        ActivePopover::Subtitle => {
+            panel = panel
+                .child(
+                    div()
+                        .text_color(rgba(GlassTokens::TEXT_SECONDARY))
+                        .child("主字幕 (sid)"),
+                )
+                .child(
+                    div()
+                        .id("sub-pri-off")
+                        .h(px(24.0))
+                        .px_2()
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xFFFF_FF1E)))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.dispatch_command(PlayerCommand::SetPrimarySub(None), cx);
+                        }))
+                        .child("关闭主字幕")
+                        .when(tracks.active_primary_sub.is_none(), |d| d.child("✓")),
+                );
+            for t in &tracks.sub_tracks {
+                let tid = t.id;
+                let active = tracks.active_primary_sub == Some(tid);
+                panel = panel.child(
+                    div()
+                        .id(("sub-pri", tid as usize))
+                        .h(px(24.0))
+                        .px_2()
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .text_color(if active {
+                            rgba(GlassTokens::ACCENT)
+                        } else {
+                            rgba(GlassTokens::TEXT_PRIMARY)
+                        })
+                        .hover(|s| s.bg(rgba(0xFFFF_FF1E)))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.dispatch_command(PlayerCommand::SetPrimarySub(Some(tid)), cx);
+                        }))
+                        .child(t.label.clone())
+                        .when(active, |d| d.child("✓")),
+                );
+            }
+            panel = panel
+                .child(
+                    div()
+                        .mt_1()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(rgba(0xFFFF_FF1E))
+                        .text_color(rgba(GlassTokens::TEXT_SECONDARY))
+                        .child("副字幕 (secondary-sid)"),
+                )
+                .child(
+                    div()
+                        .id("sub-sec-off")
+                        .h(px(24.0))
+                        .px_2()
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xFFFF_FF1E)))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.dispatch_command(PlayerCommand::SetSecondarySub(None), cx);
+                        }))
+                        .child("关闭副字幕")
+                        .when(tracks.active_secondary_sub.is_none(), |d| d.child("✓")),
+                );
+            for t in &tracks.sub_tracks {
+                let tid = t.id;
+                let active = tracks.active_secondary_sub == Some(tid);
+                panel = panel.child(
+                    div()
+                        .id(("sub-sec", tid as usize))
+                        .h(px(24.0))
+                        .px_2()
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .text_color(if active {
+                            rgba(GlassTokens::ACCENT)
+                        } else {
+                            rgba(GlassTokens::TEXT_PRIMARY)
+                        })
+                        .hover(|s| s.bg(rgba(0xFFFF_FF1E)))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.dispatch_command(PlayerCommand::SetSecondarySub(Some(tid)), cx);
+                        }))
+                        .child(t.label.clone())
+                        .when(active, |d| d.child("✓")),
+                );
+            }
+            panel = panel.child(
+                div()
+                    .mt_1()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(rgba(0xFFFF_FF1E))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("sub-delay-minus")
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(0xFFFF_FF1E)))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.dispatch_command(PlayerCommand::AdjustSubDelay(-0.1), cx);
+                            }))
+                            .child("-0.1s"),
+                    )
+                    .child(format!("延迟 {:+.1}s", tracks.sub_delay_secs))
+                    .child(
+                        div()
+                            .id("sub-delay-plus")
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(0xFFFF_FF1E)))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.dispatch_command(PlayerCommand::AdjustSubDelay(0.1), cx);
+                            }))
+                            .child("+0.1s"),
+                    ),
+            );
+            panel = panel.child(
+                div()
+                    .id("sub-add-ext")
+                    .mt_1()
+                    .h(px(26.0))
+                    .px_2()
+                    .rounded(px(5.0))
+                    .bg(rgba(0xFFFF_FF18))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.dispatch_command(PlayerCommand::AddSubtitleDialog, cx);
+                        v.close_popover(cx);
+                    }))
+                    .child("加载外挂字幕..."),
+            );
+        }
+        ActivePopover::Audio => {
+            panel = panel.child(
+                div()
+                    .text_color(rgba(GlassTokens::TEXT_SECONDARY))
+                    .child("音轨选择 (aid)"),
+            );
+            if tracks.audio_tracks.is_empty() {
+                panel = panel.child(
+                    div()
+                        .text_color(rgba(GlassTokens::TEXT_SECONDARY))
+                        .child("无可用音轨"),
+                );
+            } else {
+                for t in &tracks.audio_tracks {
+                    let tid = t.id;
+                    let active = tracks.active_audio == Some(tid);
+                    panel = panel.child(
+                        div()
+                            .id(("aud-opt", tid as usize))
+                            .h(px(26.0))
+                            .px_2()
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .text_color(if active {
+                                rgba(GlassTokens::ACCENT)
+                            } else {
+                                rgba(GlassTokens::TEXT_PRIMARY)
+                            })
+                            .hover(|s| s.bg(rgba(0xFFFF_FF1E)))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.dispatch_command(PlayerCommand::SetAudioTrack(Some(tid)), cx);
+                                v.close_popover(cx);
+                            }))
+                            .child(t.label.clone())
+                            .when(active, |d| d.child("✓")),
+                    );
+                }
             }
         }
         ActivePopover::None => {}
