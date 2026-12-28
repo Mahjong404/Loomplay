@@ -1,7 +1,7 @@
 //! Client-drawn 40px top control bar with drag region, live status badges, theme toggle,
 //! drawer toggle, and native-feel Minimize / Maximize / Close window controls.
 
-use crate::shell::{PlayerShellView, TOP_BAR_HEIGHT_PX};
+use crate::shell::{PlayerCommand, PlayerShellView, TOP_BAR_HEIGHT_PX};
 use crate::tokens::{GlassTokens, ThemeMode, ThemeTokens};
 use gpui::{
     Context, IntoElement, MouseButton, Window, WindowControlArea, div, prelude::*, px, rgba,
@@ -133,6 +133,25 @@ pub fn render_top_bar(
                 .flex()
                 .items_center()
                 .gap_1()
+                .when(!is_mini, |row| {
+                    row.child(
+                        div()
+                            .id("top-open-btn")
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(text_secondary)
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.dispatch_command(PlayerCommand::OpenVideoDialog, cx);
+                            }))
+                            .child("打开"),
+                    )
+                })
                 .when(!sidebar_docked && !is_mini, |row| {
                     row.child(
                         div()

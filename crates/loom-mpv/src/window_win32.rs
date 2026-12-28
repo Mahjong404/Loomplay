@@ -2,10 +2,20 @@
 //! - Query current monitor refresh rate (`display-fps-override` on cross-monitor moves).
 //! - Single-window Mini Always-on-Top (`HWND_TOPMOST` + compact bounds save/restore).
 
+use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
     MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -120,4 +130,107 @@ pub fn apply_mini_ontop(hwnd_raw: isize, enable: bool, saved: &mut Option<SavedW
             );
         }
     }
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Opens a native Windows file/folder dialog on the calling thread.
+fn run_open_dialog(
+    owner_hwnd: isize,
+    title: &str,
+    pick_folders: bool,
+    filters: &[(&str, &str)],
+) -> Option<PathBuf> {
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = (|| -> Option<PathBuf> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let mut opts = dialog.GetOptions().ok()?;
+            opts |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST;
+            if pick_folders {
+                opts |= FOS_PICKFOLDERS;
+            }
+            dialog.SetOptions(opts).ok()?;
+
+            let title_w = to_wide_nul(title);
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+
+            let owned_filters: Vec<(Vec<u16>, Vec<u16>)> = filters
+                .iter()
+                .map(|(name, spec)| (to_wide_nul(name), to_wide_nul(spec)))
+                .collect();
+            if !owned_filters.is_empty() && !pick_folders {
+                let specs: Vec<COMDLG_FILTERSPEC> = owned_filters
+                    .iter()
+                    .map(|(n, s)| COMDLG_FILTERSPEC {
+                        pszName: PCWSTR(n.as_ptr()),
+                        pszSpec: PCWSTR(s.as_ptr()),
+                    })
+                    .collect();
+                let _ = dialog.SetFileTypes(&specs);
+            }
+
+            let owner = if owner_hwnd != 0 {
+                Some(HWND(owner_hwnd as *mut std::ffi::c_void))
+            } else {
+                None
+            };
+            dialog.Show(owner).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = pwstr.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+            path
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+pub fn pick_video_file_dialog(owner_hwnd: isize) -> Option<PathBuf> {
+    run_open_dialog(
+        owner_hwnd,
+        "打开视频文件",
+        false,
+        &[
+            (
+                "视频文件",
+                "*.mkv;*.mp4;*.mov;*.avi;*.webm;*.flv;*.ts;*.m2ts",
+            ),
+            ("所有文件", "*.*"),
+        ],
+    )
+}
+
+pub fn pick_folder_dialog(owner_hwnd: isize) -> Option<PathBuf> {
+    run_open_dialog(owner_hwnd, "打开视频文件夹", true, &[])
+}
+
+pub fn pick_subtitle_file_dialog(owner_hwnd: isize) -> Option<PathBuf> {
+    run_open_dialog(
+        owner_hwnd,
+        "加载外挂字幕",
+        false,
+        &[
+            ("字幕文件", "*.ass;*.ssa;*.srt;*.sup;*.vtt"),
+            ("所有文件", "*.*"),
+        ],
+    )
+}
+
+pub fn pick_danmaku_file_dialog(owner_hwnd: isize) -> Option<PathBuf> {
+    run_open_dialog(
+        owner_hwnd,
+        "加载本地弹幕",
+        false,
+        &[
+            ("弹幕文件 (.xml / .ass)", "*.xml;*.ass"),
+            ("所有文件", "*.*"),
+        ],
+    )
 }

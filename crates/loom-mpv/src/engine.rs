@@ -214,6 +214,17 @@ impl MpvEngine {
         self.mpv.command(&["loadfile", &path.to_string_lossy()])
     }
 
+    pub fn add_subtitle_file(&self, path: &Path) -> Result<()> {
+        self.mpv
+            .command(&["sub-add", &path.to_string_lossy(), "select"])
+    }
+
+    pub fn current_media_title(&self) -> Option<String> {
+        self.mpv
+            .get_property_string("media-title")
+            .filter(|s| !s.is_empty())
+    }
+
     pub fn set_loop_file(&self, infinite: bool) -> Result<()> {
         self.mpv
             .set_property_string("loop-file", if infinite { "inf" } else { "no" })

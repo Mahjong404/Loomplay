@@ -8,8 +8,8 @@ use crate::bottom_bar::{
 use crate::tokens::{GlassTokens, ThemeMode, ThemeTokens};
 use crate::top_bar::render_top_bar;
 use gpui::{
-    Context, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Window, div, prelude::*, px, rgba,
+    Context, ExternalPaths, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Window, div, prelude::*, px, rgba,
 };
 use gpui_renderer_d3d11::video_layer::{
     self, AcquireFrameFn, GlassBlurRect, OnPresentedFn, VideoFrameState,
@@ -19,6 +19,7 @@ use loom_player_core::playback::{
     clamp_speed,
 };
 use loom_player_core::view_state::{EscAction, SidebarTab, ViewState};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,7 @@ const OSD_TOAST_DURATION: Duration = Duration::from_millis(1400);
 
 pub type OnVideoResizeFn = Arc<dyn Fn(u32, u32) + Send + Sync>;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PlayerCommand {
     TogglePause,
     SeekRelative(f64),
@@ -43,6 +44,9 @@ pub enum PlayerCommand {
     FrameBackStep,
     Screenshot,
     SetMiniOnTop(bool),
+    OpenVideoDialog,
+    OpenFolderDialog,
+    DropPaths(Vec<PathBuf>),
 }
 
 pub type OnCommandFn = Arc<dyn Fn(PlayerCommand) + Send + Sync>;
@@ -127,6 +131,11 @@ impl PlayerShellView {
         &self.media_title
     }
 
+    pub fn set_media_title(&mut self, title: impl Into<String>, cx: &mut Context<Self>) {
+        self.media_title = title.into();
+        cx.notify();
+    }
+
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
     }
@@ -187,7 +196,7 @@ impl PlayerShellView {
     pub fn dispatch_command(&mut self, cmd: PlayerCommand, cx: &mut Context<Self>) {
         self.hud_auto_hide.bump(Instant::now());
         if let Some(cb) = &self.on_command {
-            cb(cmd);
+            cb(cmd.clone());
         }
         match cmd {
             PlayerCommand::TogglePause => {
@@ -541,6 +550,12 @@ impl Render for PlayerShellView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(Self::handle_key_up))
+            .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
+                let list: Vec<PathBuf> = paths.paths().to_vec();
+                if !list.is_empty() {
+                    v.dispatch_command(PlayerCommand::DropPaths(list), cx);
+                }
+            }))
             .on_mouse_move(cx.listener(|v, _: &MouseMoveEvent, _, cx| {
                 v.hud_auto_hide.bump(Instant::now());
                 if v.view_state.uses_video_glass_hud() {
@@ -556,7 +571,11 @@ impl Render for PlayerShellView {
                     .absolute()
                     .top(px(if glass_hud { 0.0 } else { TOP_BAR_HEIGHT_PX }))
                     .left_0()
-                    .right(px(if sidebar_docked { SIDEBAR_WIDTH_PX } else { 0.0 }))
+                    .right(px(if sidebar_docked {
+                        SIDEBAR_WIDTH_PX
+                    } else {
+                        0.0
+                    }))
                     .bottom(px(if glass_hud {
                         0.0
                     } else {
@@ -593,7 +612,54 @@ impl Render for PlayerShellView {
                                 div()
                                     .text_xs()
                                     .text_color(rgba(GlassTokens::TEXT_SECONDARY))
-                                    .child("通过命令行传入视频路径即可播放（支持 W / T / F / P / Space / 长按 →）"),
+                                    .child("拖放视频 / 文件夹 / 字幕 / 弹幕到此处"),
+                            )
+                            .child(
+                                div()
+                                    .mt_2()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .id("empty-open-video")
+                                            .px_4()
+                                            .py(px(7.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgba(theme.accent_selected))
+                                            .border_1()
+                                            .border_color(rgba(theme.border_active))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgba(GlassTokens::TEXT_PRIMARY))
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.dispatch_command(
+                                                    PlayerCommand::OpenVideoDialog,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("打开视频"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("empty-open-folder")
+                                            .px_4()
+                                            .py(px(7.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgba(theme.bg_surface))
+                                            .border_1()
+                                            .border_color(rgba(theme.border_subtle))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgba(GlassTokens::TEXT_PRIMARY))
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.dispatch_command(
+                                                    PlayerCommand::OpenFolderDialog,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("打开文件夹"),
+                                    ),
                             )
                     }),
             )
@@ -641,11 +707,13 @@ impl Render for PlayerShellView {
                                     div()
                                         .id("tab-playlist")
                                         .cursor_pointer()
-                                        .text_color(if self.view_state.active_tab == SidebarTab::Playlist {
-                                            panel_accent
-                                        } else {
-                                            panel_text
-                                        })
+                                        .text_color(
+                                            if self.view_state.active_tab == SidebarTab::Playlist {
+                                                panel_accent
+                                            } else {
+                                                panel_text
+                                            },
+                                        )
                                         .on_click(cx.listener(|v, _, _, cx| {
                                             v.view_state.active_tab = SidebarTab::Playlist;
                                             cx.notify();
@@ -656,11 +724,13 @@ impl Render for PlayerShellView {
                                     div()
                                         .id("tab-danmaku")
                                         .cursor_pointer()
-                                        .text_color(if self.view_state.active_tab == SidebarTab::Danmaku {
-                                            panel_accent
-                                        } else {
-                                            panel_text
-                                        })
+                                        .text_color(
+                                            if self.view_state.active_tab == SidebarTab::Danmaku {
+                                                panel_accent
+                                            } else {
+                                                panel_text
+                                            },
+                                        )
                                         .on_click(cx.listener(|v, _, _, cx| {
                                             v.view_state.active_tab = SidebarTab::Danmaku;
                                             cx.notify();
@@ -671,11 +741,13 @@ impl Render for PlayerShellView {
                                     div()
                                         .id("tab-enhance")
                                         .cursor_pointer()
-                                        .text_color(if self.view_state.active_tab == SidebarTab::Enhance {
-                                            panel_accent
-                                        } else {
-                                            panel_text
-                                        })
+                                        .text_color(
+                                            if self.view_state.active_tab == SidebarTab::Enhance {
+                                                panel_accent
+                                            } else {
+                                                panel_text
+                                            },
+                                        )
                                         .on_click(cx.listener(|v, _, _, cx| {
                                             v.view_state.active_tab = SidebarTab::Enhance;
                                             cx.notify();
@@ -683,7 +755,12 @@ impl Render for PlayerShellView {
                                         .child("增强"),
                                 ),
                         )
-                        .child(div().text_xs().text_color(panel_text).child(active_tab_label)),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(panel_text)
+                                .child(active_tab_label),
+                        ),
                 )
             })
             .when(hud_visible, |root| {

@@ -14,8 +14,14 @@ use gpui_platform_windows::WindowsPlatform;
 use gpui_renderer_d3d11::video_layer::{self, AcquireFrameFn, OnPresentedFn};
 use loom_mpv::dxgi::{create_factory, select_adapter};
 use loom_mpv::engine::{MpvEngine, MpvEngineConfig};
-use loom_mpv::window_win32::{SavedWindowRect, apply_mini_ontop, monitor_refresh_hz};
+use loom_mpv::window_win32::{
+    SavedWindowRect, apply_mini_ontop, monitor_refresh_hz, pick_folder_dialog,
+    pick_video_file_dialog,
+};
 use loom_player_core::playback::PlaybackSnapshot;
+use loom_player_core::playlist::{
+    ExternalFileKind, classify_external_file, is_supported_video, scan_directory_episodes,
+};
 use loom_player_core::presets::{GpuPreference, InterpolationPreset, UpscalerPreset};
 use loom_player_core::view_state::ViewState;
 use loom_player_ui::shell::{
@@ -421,6 +427,42 @@ fn main() -> Result<()> {
                     PlayerCommand::SetMiniOnTop(enable) => {
                         let mut guard = saved_mini_rect.lock().unwrap();
                         apply_mini_ontop(hwnd_raw, enable, &mut guard);
+                    }
+                    PlayerCommand::OpenVideoDialog => {
+                        let eng = engine_cmd.clone();
+                        std::thread::spawn(move || {
+                            if let Some(path) = pick_video_file_dialog(hwnd_raw) {
+                                let _ = eng.load_file(&path);
+                            }
+                        });
+                    }
+                    PlayerCommand::OpenFolderDialog => {
+                        let eng = engine_cmd.clone();
+                        std::thread::spawn(move || {
+                            if let Some(dir) = pick_folder_dialog(hwnd_raw)
+                                && let Ok(episodes) = scan_directory_episodes(&dir)
+                                && let Some(first) = episodes.first()
+                            {
+                                let _ = eng.load_file(first);
+                            }
+                        });
+                    }
+                    PlayerCommand::DropPaths(paths) => {
+                        for path in paths {
+                            if path.is_dir() {
+                                if let Ok(episodes) = scan_directory_episodes(&path)
+                                    && let Some(first) = episodes.first()
+                                {
+                                    let _ = engine_cmd.load_file(first);
+                                    break;
+                                }
+                            } else if is_supported_video(&path) {
+                                let _ = engine_cmd.load_file(&path);
+                                break;
+                            } else if classify_external_file(&path) == ExternalFileKind::Subtitle {
+                                let _ = engine_cmd.add_subtitle_file(&path);
+                            }
+                        }
                     }
                 });
 
