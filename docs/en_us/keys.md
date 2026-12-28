@@ -1,21 +1,39 @@
-# Default Shortcuts
+# Default Keybindings & Mouse Controls
+
+[简体中文](../zh_cn/keys.md) · English
+
+## Keyboard Shortcuts
+
+While the playlist filter, danmaku keyword input, or danmaku timeline search box is active, keystrokes are captured by that input and will not trigger playback shortcuts. Press `Enter` or `Esc` to exit text input mode.
 
 | Key | Action |
 | --- | --- |
 | `Space` / `K` | Play / Pause |
-| `Right` tap / hold | Seek +5s / Temporary `2.0x` speed (restores on release) |
-| `Left` | Seek -5s |
-| `Up` / `Down` | Volume `+5%` / `-5%` |
+| `→` (short tap) | Seek forward `5s` |
+| `→` (hold `>= 260ms`) | Temporary `2.0x` speed (restores prior speed on release or window blur) |
+| `←` | Seek backward `5s` |
+| `↑` / `↓` | Volume `+5%` / `-5%` (up to `150%`) |
 | `M` | Toggle mute |
-| `D` | Toggle danmaku overlay (never modifies primary/secondary subtitles) |
-| `C` / `X` / `Z` | Speed up / down (±0.25x) / reset `1.0x` |
-| `,` / `.` | Previous / next frame |
-| `PageUp` / `PageDown` or `[` / `]` | Previous / next episode |
+| `D` | Toggle danmaku and clear overlay immediately (independent of subtitles) |
+| `C` / `X` / `Z` | Speed `+0.25x` / `-0.25x` (`0.25x–3.0x`) / Reset `1.0x` |
+| `,` / `.` | Frame step backward / forward |
+| `PageUp` / `PageDown` or `[` / `]` | Previous / Next episode |
 | `W` | Toggle Wide layout |
-| `T` | Toggle Window Fill |
-| `F` / Double-click video | Toggle Fullscreen |
+| `T` | Toggle Window-Fill mode |
+| `F` | Toggle Fullscreen |
 | `P` | Toggle Single-Window Mini Always-on-Top |
-| `Alt+1` / `Alt+2` / `Alt+3` | Switch Playlist / Danmaku / Enhance sidebar or drawer |
-| `Ctrl+I` | Toggle GPU & Render Stats card |
-| `S` | Save screenshot to `<data_root>/screenshots/` |
-| `Esc` | Unwind top layer (Popover → Drawer → Fullscreen → Window Fill → Mini Always-on-Top) |
+| `Alt+1` / `Alt+2` / `Alt+3` | Open or switch Playlist / Danmaku / Enhance sidebar or drawer |
+| `Ctrl+I` | Toggle GPU & render stats card in Enhance panel |
+| `S` | Save screenshot to `<data_root>/screenshots/loomplay-<ms>-<seq>.png` |
+| `Esc` | Unified unwind stack (Input → Popover → Drawer → Fullscreen → Window-Fill → Mini) |
+
+## Mouse Controls
+
+| Action | Behavior |
+| --- | --- |
+| Click video canvas | Dismiss open popovers and exit text input focus |
+| Double-click video canvas | Toggle Fullscreen by default; toggles Play / Pause when `double_click_fullscreen = false` in `settings.toml` |
+| Drag / double-click top bar | Move window / maximize or restore |
+| Hover / click / drag timeline | Show timestamp & thumbnail preview / jump / live drag-to-seek (`65ms` throttle + exact release commit) |
+| Click time readout | Toggle elapsed/total vs elapsed/remaining time |
+| Drag-and-drop files or folders | Automatically opens videos, folders, external subtitles, or local danmaku |
