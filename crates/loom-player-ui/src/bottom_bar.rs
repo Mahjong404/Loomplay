@@ -74,14 +74,25 @@ pub fn render_bottom_controls(
         px(0.0)
     };
 
-    let progress = snap.progress_ratio();
-    let track_h = if view.timeline_hovered() { 6.0 } else { 3.0 };
+    let displayed_pos = view.displayed_position_secs();
+    let progress = if snap.duration_secs > 0.0 {
+        (displayed_pos / snap.duration_secs).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let track_h = if view.reduced_motion() {
+        4.0
+    } else if view.timeline_hovered() || view.is_seeking() {
+        6.0
+    } else {
+        3.0
+    };
     let track_w = (bar_width_px - 32.0).max(40.0);
     let fill_w = (track_w * progress).clamp(0.0, track_w);
     let bar_left_x = if glass_hud { 24.0 } else { 0.0 } + 16.0;
     let duration_secs = snap.duration_secs;
     let time_label = format_time_readout(
-        snap.position_secs,
+        displayed_pos,
         snap.duration_secs,
         view.show_remaining_time(),
     );
@@ -147,7 +158,9 @@ pub fn render_bottom_controls(
                     v.set_timeline_hovered(*hovered, cx);
                 }))
                 .on_mouse_move(cx.listener(move |v, ev: &MouseMoveEvent, _, cx| {
-                    if duration_secs > 0.0 && v.timeline_hovered() {
+                    if v.is_seeking() {
+                        v.update_seek_drag(f32::from(ev.position.x), cx);
+                    } else if duration_secs > 0.0 && v.timeline_hovered() {
                         let raw_x = f32::from(ev.position.x);
                         let ratio = ((raw_x - bar_left_x) / track_w).clamp(0.0, 1.0);
                         v.update_timeline_hover_pos(raw_x, f64::from(ratio) * duration_secs, cx);
@@ -156,14 +169,13 @@ pub fn render_bottom_controls(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                        if duration_secs > 0.0 {
-                            let x = f32::from(ev.position.x) - bar_left_x;
-                            let ratio = (x / track_w).clamp(0.0, 1.0);
-                            v.dispatch_command(
-                                PlayerCommand::SeekAbsolute(f64::from(ratio) * duration_secs),
-                                cx,
-                            );
-                        }
+                        v.begin_seek_drag(
+                            f32::from(ev.position.x),
+                            bar_left_x,
+                            track_w,
+                            duration_secs,
+                            cx,
+                        );
                     }),
                 )
                 .child(

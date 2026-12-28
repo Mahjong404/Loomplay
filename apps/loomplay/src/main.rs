@@ -14,7 +14,7 @@ use gpui::{
 };
 use gpui_platform_windows::WindowsPlatform;
 use gpui_renderer_d3d11::video_layer::{self, AcquireFrameFn, OnPresentedFn};
-use loom_mpv::dxgi::{create_factory, select_adapter};
+use loom_mpv::dxgi::{adapter_for_hwnd, create_factory, select_adapter};
 use loom_mpv::engine::{MpvEngine, MpvEngineConfig};
 use loom_mpv::window_win32::monitor_refresh_hz;
 use loom_player_core::presets::{GpuPreference, InterpolationPreset, UpscalerPreset};
@@ -246,8 +246,15 @@ fn main() -> Result<()> {
 
     let t_launch = Instant::now();
     let args = LaunchArgs::parse();
-    let data_root = resolve_data_root(args.data_root.clone());
-    let settings = Settings::load_or_default(&data_root.join("settings.toml")).unwrap_or_default();
+    let is_verify_launch = args.verify_mode.is_some() || args.verify_phase3;
+    let data_root = if is_verify_launch && args.data_root.is_none() {
+        std::env::temp_dir().join("loomplay-verify")
+    } else {
+        resolve_data_root(args.data_root.clone())
+    };
+    let settings_outcome = Settings::load_safe(&data_root.join("settings.toml"));
+    let settings = settings_outcome.settings;
+    let settings_load_error = settings_outcome.load_error;
     let effective_gpu_pref = args.gpu_preference.unwrap_or(settings.gpu_preference);
     let dll_path = resolve_libmpv_dll(args.dll_path.clone())?;
     let factory = create_factory()?;
@@ -321,6 +328,7 @@ fn main() -> Result<()> {
                             log_file: Some(log_path.clone()),
                         },
                         &consumer_dev,
+                        initial_device_gen,
                     )
                     .expect("Starting MpvEngine"),
                 );
@@ -333,11 +341,15 @@ fn main() -> Result<()> {
                     ThemePreference::Dark => ThemeMode::Dark,
                     ThemePreference::Light => ThemeMode::Light,
                 };
+                let double_click_fullscreen = settings.double_click_fullscreen;
+                let reduced_motion = settings.reduced_motion;
+
                 let ctrl = Arc::new(Mutex::new(PlayerController::new(
                     data_root.clone(),
-                    shaders_dir.clone(),
+                    shaders_dir,
                     adapter_luid_hex.clone(),
                     settings,
+                    settings_load_error,
                 )));
 
                 let _ = engine.apply_interpolation(args.interpolation);
@@ -345,23 +357,20 @@ fn main() -> Result<()> {
                     let _ = engine.set_display_fps(hz);
                 }
                 if args.upscaler != UpscalerPreset::None {
-                    let _ = engine.apply_upscaler(&args.upscaler, &shaders_dir);
-                    ctrl.lock().unwrap().enhance.upscaler = args.upscaler.clone();
+                    ctrl.lock()
+                        .unwrap()
+                        .apply_upscaler_preset(&engine, args.upscaler.clone());
                 }
                 if args.verify_mode.is_some() || args.verify_phase3 {
                     let _ = engine.set_loop_file(true);
                 }
 
+                // Route media loading through PlayerController in BOTH interactive & verify modes
+                // so `has_media == true`, empty state never covers the video, and controller logic is tested.
                 if let Some(media) = &args.media_path {
-                    if args.verify_mode.is_some() || args.verify_phase3 {
-                        if let Err(err) = engine.load_file(media) {
-                            eprintln!("[loomplay] failed to load {}: {err:#}", media.display());
-                        }
-                    } else {
-                        ctrl.lock()
-                            .unwrap()
-                            .open_media_file(&engine, media.clone(), None);
-                    }
+                    ctrl.lock()
+                        .unwrap()
+                        .open_media_file(&engine, media.clone(), None);
                 }
 
                 let first_presented_us = Arc::new(AtomicU64::new(0));
@@ -369,14 +378,25 @@ fn main() -> Result<()> {
                 let engine_acquire = engine.clone();
                 let gen_acquire = observed_device_gen.clone();
                 let acquire_frame: AcquireFrameFn = Arc::new(move || {
-                    if let Some((latest_dev, _, latest_gen)) =
-                        video_layer::get_window_device(hwnd_raw)
-                        && latest_gen != gen_acquire.load(Ordering::Acquire)
-                    {
+                    let Some((latest_dev, _, latest_gen)) = video_layer::get_window_device(hwnd_raw)
+                    else {
+                        return (None, false);
+                    };
+                    // Strict device-generation isolation: if GPUI recreated its D3D11 device,
+                    // fence off old SRVs immediately and return None until new generation renders.
+                    if latest_gen != gen_acquire.load(Ordering::Acquire) {
                         gen_acquire.store(latest_gen, Ordering::Release);
-                        engine_acquire.recover_device_lost(latest_dev);
+                        engine_acquire.recover_device_lost(latest_dev, latest_gen);
+                        return (None, false);
                     }
-                    engine_acquire.mailbox().acquire_for_display()
+                    let res = engine_acquire.mailbox().acquire_for_display(latest_gen);
+                    if res.needs_recovery
+                        && engine_acquire.mailbox().take_abandoned_recovery_flag()
+                    {
+                        engine_acquire.recover_device_lost(latest_dev, latest_gen);
+                        return (None, false);
+                    }
+                    (res.srv, res.switched)
                 });
 
                 let engine_pres = engine.clone();
@@ -395,8 +415,8 @@ fn main() -> Result<()> {
 
                 let engine_resize = engine.clone();
                 let on_video_resize: OnVideoResizeFn = Arc::new(move |w, h| {
-                    if let Some((dev, _, _)) = video_layer::get_window_device(hwnd_raw) {
-                        engine_resize.request_resize(dev, w, h);
+                    if let Some((dev, _, dev_gen)) = video_layer::get_window_device(hwnd_raw) {
+                        engine_resize.request_resize(dev, dev_gen, w, h);
                     }
                 });
 
@@ -424,7 +444,15 @@ fn main() -> Result<()> {
                 let on_request_thumbnail: OnRequestThumbnailFn =
                     Arc::new(move |secs| ctrl_thumb.lock().unwrap().request_thumbnail(secs));
 
-                let continue_hint = ctrl.lock().unwrap().continue_watching_hint();
+                let (continue_hint, initial_toast, thumb_ready_rx) = {
+                    let c = ctrl.lock().unwrap();
+                    (
+                        c.continue_watching_hint(),
+                        c.enhance.config_warning.clone(),
+                        c.thumbnails.ready_rx(),
+                    )
+                };
+
                 let view = cx.new(|cx| {
                     PlayerShellView::new(
                         PlayerShellConfig {
@@ -438,6 +466,9 @@ fn main() -> Result<()> {
                             },
                             theme_mode: initial_theme,
                             blur_enabled: args.blur_enabled,
+                            double_click_fullscreen,
+                            reduced_motion,
+                            initial_toast,
                             continue_watching: continue_hint,
                             acquire_frame,
                             on_presented: Some(on_presented),
@@ -445,70 +476,131 @@ fn main() -> Result<()> {
                             on_command: Some(on_command),
                             on_request_thumbnail: Some(on_request_thumbnail),
                         },
+                        window,
                         cx,
                     )
                 });
 
                 window.focus(&view.read(cx).focus_handle().clone(), cx);
 
-                // Interactive mode: 33ms danmaku osd-overlay tick + ~200ms UI metadata/monitor Hz sync.
-                if args.verify_mode.is_none() && !args.verify_phase3 {
-                    let view_sync = view.downgrade();
-                    let engine_sync = engine.clone();
-                    let ctrl_sync = ctrl.clone();
-                    let manual_fps = args.display_fps_override.is_some();
-                    cx.spawn(async move |cx| {
-                        let mut tick: u64 = 0;
-                        loop {
-                            {
-                                let mut c = ctrl_sync.lock().unwrap();
+                // Push newly extracted hover thumbnails directly to the UI (works while cursor is stationary).
+                let view_thumb = view.downgrade();
+                cx.spawn(async move |cx| {
+                    while let Ok((key, bytes)) = thumb_ready_rx.recv().await {
+                        let ok = cx.update(|cx| {
+                            view_thumb
+                                .update(cx, |v, cx| {
+                                    v.on_thumbnail_ready(&key.path, key.bucket_secs, bytes, cx);
+                                })
+                                .is_ok()
+                        });
+                        if !ok {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+
+                // Unified adaptive UI sync loop (runs in BOTH interactive & verification modes):
+                // - 33ms danmaku cadence ONLY when danmaku is loaded, enabled, and playing.
+                // - ~200-250ms metadata check otherwise; `sync_ui_state` only notifies on actual diff.
+                // - Monitor refresh rate & cross-adapter check at 1Hz (not 5Hz).
+                let view_sync = view.downgrade();
+                let engine_sync = engine.clone();
+                let ctrl_sync = ctrl.clone();
+                let manual_fps = args.display_fps_override.is_some();
+                let render_luid = adapter_luid;
+                let is_verify = args.verify_mode.is_some() || args.verify_phase3;
+                cx.spawn(async move |cx| {
+                    let mut last_meta_sync = Instant::now() - Duration::from_secs(1);
+                    let mut last_monitor_check = Instant::now() - Duration::from_secs(2);
+                    let mut cached_monitor_hz = monitor_refresh_hz(hwnd_raw);
+                    let dxgi_factory = create_factory().ok();
+
+                    loop {
+                        let fast_dm = {
+                            let mut c = ctrl_sync.lock().unwrap();
+                            if !is_verify {
                                 c.tick_danmaku(&engine_sync);
-                                if tick.is_multiple_of(6) {
-                                    c.tick_skip_and_completion(&engine_sync);
-                                }
                             }
-                            if tick.is_multiple_of(6) {
-                                let monitor_hz = monitor_refresh_hz(hwnd_raw);
-                                if !manual_fps && let Some(hz) = monitor_hz {
+                            c.needs_fast_danmaku_tick(&engine_sync)
+                        };
+
+                        let now = Instant::now();
+                        let meta_interval = if engine_sync.is_paused() {
+                            Duration::from_millis(250)
+                        } else {
+                            Duration::from_millis(200)
+                        };
+
+                        if now.saturating_duration_since(last_meta_sync) >= meta_interval {
+                            last_meta_sync = now;
+
+                            if now.saturating_duration_since(last_monitor_check)
+                                >= Duration::from_secs(1)
+                            {
+                                last_monitor_check = now;
+                                cached_monitor_hz = monitor_refresh_hz(hwnd_raw);
+                                if !manual_fps && let Some(hz) = cached_monitor_hz {
                                     let _ = engine_sync.sync_display_fps(hz);
                                 }
-                                let ui_sync = ctrl_sync
-                                    .lock()
-                                    .unwrap()
-                                    .build_ui_snapshots(&engine_sync, monitor_hz);
-                                let updated = cx.update(|cx| {
-                                    view_sync
-                                        .update(cx, |v, cx| {
-                                            v.sync_ui_state(
-                                                ui_sync.snapshot,
-                                                ui_sync.tracks,
-                                                ui_sync.danmaku,
-                                                ui_sync.enhance,
-                                                ui_sync.episodes,
-                                                ui_sync.current_episode,
-                                                ui_sync.auto_next,
-                                                ui_sync.media_title,
-                                                cx,
-                                            )
-                                        })
-                                        .is_ok()
-                                });
-                                if !updated {
-                                    ctrl_sync
-                                        .lock()
-                                        .unwrap()
-                                        .persist_current_episode(&engine_sync, None);
-                                    break;
+                                if let Some(ref f) = dxgi_factory
+                                    && let Some(mon_adapter) = adapter_for_hwnd(f, hwnd_raw)
+                                {
+                                    let cross = mon_adapter.luid_low != render_luid.0
+                                        || mon_adapter.luid_high != render_luid.1;
+                                    let mut c = ctrl_sync.lock().unwrap();
+                                    c.enhance.cross_adapter_warning = if cross {
+                                        Some(format!(
+                                            "当前窗口位于跨适配器显示器（{}），可能增加合成拷贝开销",
+                                            mon_adapter.name
+                                        ))
+                                    } else {
+                                        None
+                                    };
                                 }
                             }
-                            tick = tick.wrapping_add(1);
-                            cx.background_executor()
-                                .timer(Duration::from_millis(33))
-                                .await;
+
+                            let ui_sync = {
+                                let mut c = ctrl_sync.lock().unwrap();
+                                if !is_verify {
+                                    c.tick_skip_and_completion(&engine_sync);
+                                }
+                                c.build_ui_snapshots(&engine_sync, cached_monitor_hz)
+                            };
+                            let updated = cx.update(|cx| {
+                                view_sync
+                                    .update(cx, |v, cx| {
+                                        v.sync_ui_state(
+                                            ui_sync.snapshot,
+                                            ui_sync.tracks,
+                                            ui_sync.danmaku,
+                                            ui_sync.enhance,
+                                            ui_sync.episodes,
+                                            ui_sync.current_episode,
+                                            ui_sync.auto_next,
+                                            ui_sync.media_title,
+                                            cx,
+                                        )
+                                    })
+                                    .is_ok()
+                            });
+                            if !updated {
+                                ctrl_sync
+                                    .lock()
+                                    .unwrap()
+                                    .persist_current_episode(&engine_sync, None);
+                                break;
+                            }
                         }
-                    })
-                    .detach();
-                }
+
+                        let sleep_ms = if fast_dm && !is_verify { 33 } else { 200 };
+                        cx.background_executor()
+                            .timer(Duration::from_millis(sleep_ms))
+                            .await;
+                    }
+                })
+                .detach();
 
                 if args.verify_phase3 {
                     let out_path = args
@@ -517,10 +609,11 @@ fn main() -> Result<()> {
                         .unwrap_or_else(|| data_root.join("phase3-coexistence.json"));
                     let view_weak = view.downgrade();
                     let engine_v = engine.clone();
+                    let ctrl_v = ctrl.clone();
                     let root_v = data_root.clone();
                     cx.spawn(async move |cx| {
                         run_phase3_coexistence(
-                            cx, engine_v, view_weak, hwnd_raw, root_v, out_path, log_path,
+                            cx, engine_v, ctrl_v, view_weak, hwnd_raw, root_v, out_path, log_path,
                         )
                         .await;
                     })
@@ -542,10 +635,13 @@ fn main() -> Result<()> {
                     };
                     let view_weak = view.downgrade();
                     let engine_v = engine.clone();
+                    let ctrl_v = ctrl.clone();
                     let first_v = first_presented_us.clone();
                     cx.spawn(async move |cx| {
-                        run_verification(cx, cfg, engine_v, view_weak, hwnd_raw, t_launch, first_v)
-                            .await;
+                        run_verification(
+                            cx, cfg, engine_v, ctrl_v, view_weak, hwnd_raw, t_launch, first_v,
+                        )
+                        .await;
                     })
                     .detach();
                 }

@@ -1,7 +1,10 @@
 //! Right-hand three-tab sidebar (Playlist / Danmaku / Enhance), rendered as either a
 //! 300px docked solid panel or a frosted-glass overlay drawer.
 
-use crate::shell::{PlayerCommand, PlayerShellView, SIDEBAR_WIDTH_PX, TOP_BAR_HEIGHT_PX};
+use crate::shell::{
+    PlayerCommand, PlayerShellView, SIDEBAR_WIDTH_PX, TOP_BAR_HEIGHT_PX, TextInputTarget,
+};
+use crate::state::UpscalerLoadState;
 use crate::tokens::{GlassTokens, ThemeTokens};
 use gpui::{Context, IntoElement, div, prelude::*, px, rgba};
 use loom_player_core::playback::format_time_secs;
@@ -139,13 +142,33 @@ fn render_playlist_tab(
     let current = view.current_episode_path();
     let reversed = view.playlist_reversed();
     let auto_next = view.auto_next();
+    let filter_raw = view.playlist_filter();
+    let filter_lc = filter_raw.trim().to_ascii_lowercase();
+    let filter_active = view.active_text_input() == Some(TextInputTarget::PlaylistFilter);
 
-    let mut indices: Vec<usize> = (0..episodes.len()).collect();
+    let mut indices: Vec<usize> = (0..episodes.len())
+        .filter(|&i| {
+            filter_lc.is_empty()
+                || episodes[i]
+                    .display_name
+                    .to_ascii_lowercase()
+                    .contains(&filter_lc)
+        })
+        .collect();
     if reversed {
         indices.reverse();
     }
 
-    let mut list = div().flex_1().flex().flex_col().gap_1().overflow_hidden();
+    let mut list = div()
+        .id("playlist-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(view.playlist_scroll())
+        .flex()
+        .flex_col()
+        .gap_1();
+
     if episodes.is_empty() {
         list = list.child(
             div()
@@ -153,8 +176,15 @@ fn render_playlist_tab(
                 .text_color(text_secondary)
                 .child("打开视频或文件夹后自动聚合当前目录剧集"),
         );
+    } else if indices.is_empty() {
+        list = list.child(
+            div()
+                .text_xs()
+                .text_color(text_secondary)
+                .child("没有匹配的剧集"),
+        );
     } else {
-        for idx in indices.into_iter().take(24) {
+        for idx in indices {
             let ep = &episodes[idx];
             let is_cur = current.is_some_and(|p| p == ep.path.as_path());
             let path = ep.path.clone();
@@ -207,8 +237,21 @@ fn render_playlist_tab(
         }
     }
 
+    let filter_display = if filter_raw.is_empty() {
+        if filter_active {
+            "输入剧集关键词… (Enter/Esc 退出)".to_string()
+        } else {
+            "点击按名称筛选剧集…".to_string()
+        }
+    } else if filter_active {
+        format!("{filter_raw}▏")
+    } else {
+        filter_raw.to_string()
+    };
+
     div()
         .flex_1()
+        .min_h_0()
         .flex()
         .flex_col()
         .gap_2()
@@ -234,6 +277,50 @@ fn render_playlist_tab(
                         }))
                         .child(if reversed { "倒序" } else { "正序" }),
                 ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .id("playlist-filter-box")
+                        .flex_1()
+                        .px_2()
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(rgba(0x0000_0028))
+                        .border_1()
+                        .border_color(if filter_active { accent } else { border })
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(if filter_raw.is_empty() {
+                            text_secondary
+                        } else {
+                            text_primary
+                        })
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.set_active_text_input(Some(TextInputTarget::PlaylistFilter), cx);
+                        }))
+                        .child(filter_display),
+                )
+                .when(!filter_raw.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .id("playlist-filter-clear")
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(text_secondary)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.clear_playlist_filter(cx);
+                            }))
+                            .child("✕"),
+                    )
+                }),
         )
         .child(list)
         .child(
@@ -283,6 +370,11 @@ fn render_danmaku_tab(
 ) -> impl IntoElement {
     let dm = view.danmaku_state();
     let cfg = dm.settings.clone();
+    let kw_active = view.active_text_input() == Some(TextInputTarget::DanmakuKeyword);
+    let kw_draft = view.danmaku_keyword_draft();
+    let search_active = view.active_text_input() == Some(TextInputTarget::DanmakuSearch);
+    let search_raw = view.danmaku_search();
+    let search_lc = search_raw.trim().to_ascii_lowercase();
 
     let pill = |id: &'static str, label: &'static str, active: bool| {
         div()
@@ -351,6 +443,40 @@ fn render_danmaku_tab(
         );
     }
 
+    let mut font_row = div().flex().items_center().gap_1();
+    for &(id, label, val) in &[
+        ("dm-fs-75", "0.75×", 0.75f32),
+        ("dm-fs-100", "1.0×", 1.0),
+        ("dm-fs-125", "1.25×", 1.25),
+        ("dm-fs-150", "1.5×", 1.5),
+    ] {
+        let active = (cfg.font_scale - val).abs() < 0.05;
+        let mut next = cfg.clone();
+        next.font_scale = val;
+        font_row = font_row.child(pill(id, label, active).on_click(cx.listener(
+            move |v, _, _, cx| {
+                v.dispatch_command(PlayerCommand::UpdateDanmakuSettings(next.clone()), cx);
+            },
+        )));
+    }
+
+    let mut speed_row = div().flex().items_center().gap_1();
+    for &(id, label, val) in &[
+        ("dm-spd-75", "慢", 0.75f32),
+        ("dm-spd-100", "适中", 1.0),
+        ("dm-spd-125", "较快", 1.25),
+        ("dm-spd-150", "极快", 1.5),
+    ] {
+        let active = (cfg.speed_multiplier - val).abs() < 0.05;
+        let mut next = cfg.clone();
+        next.speed_multiplier = val;
+        speed_row = speed_row.child(pill(id, label, active).on_click(cx.listener(
+            move |v, _, _, cx| {
+                v.dispatch_command(PlayerCommand::UpdateDanmakuSettings(next.clone()), cx);
+            },
+        )));
+    }
+
     let mut block_scroll = cfg.clone();
     block_scroll.block_scroll = !cfg.block_scroll;
     let mut block_top = cfg.clone();
@@ -364,7 +490,42 @@ fn render_danmaku_tab(
     let mut toggle_enabled = cfg.clone();
     toggle_enabled.enabled = !cfg.enabled;
 
-    let mut timeline = div().flex_1().flex().flex_col().gap_1().overflow_hidden();
+    let mut kw_chips = div().flex().flex_wrap().gap_1();
+    for (idx, kw) in cfg.keyword_filters.iter().enumerate() {
+        kw_chips = kw_chips.child(
+            div()
+                .id(("dm-kw-chip", idx))
+                .px_2()
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(selected_bg)
+                .cursor_pointer()
+                .text_xs()
+                .text_color(text_primary)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.remove_danmaku_keyword(idx, cx);
+                }))
+                .child(format!("{kw} ✕")),
+        );
+    }
+
+    let filtered_tl: Vec<(f64, &str)> = dm
+        .timeline_entries
+        .iter()
+        .filter(|(_, text)| search_lc.is_empty() || text.to_ascii_lowercase().contains(&search_lc))
+        .take(200)
+        .map(|(ts, text)| (*ts, text.as_str()))
+        .collect();
+
+    let mut timeline = div()
+        .id("danmaku-timeline-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(view.danmaku_scroll())
+        .flex()
+        .flex_col()
+        .gap_1();
     if dm.timeline_entries.is_empty() {
         timeline = timeline.child(
             div()
@@ -372,9 +533,16 @@ fn render_danmaku_tab(
                 .text_color(text_secondary)
                 .child("尚未加载弹幕（支持 B 站 .xml 或手动指定 .ass，绝不与双字幕冲突）"),
         );
+    } else if filtered_tl.is_empty() {
+        timeline = timeline.child(
+            div()
+                .text_xs()
+                .text_color(text_secondary)
+                .child("没有匹配的弹幕内容"),
+        );
     } else {
-        for (idx, (ts, text)) in dm.timeline_entries.iter().take(16).enumerate() {
-            let jump_to = *ts;
+        for (idx, (ts, text)) in filtered_tl.into_iter().enumerate() {
+            let jump_to = ts;
             timeline = timeline.child(
                 div()
                     .id(("dm-tl", idx))
@@ -388,13 +556,35 @@ fn render_danmaku_tab(
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.dispatch_command(PlayerCommand::SeekAbsolute(jump_to), cx);
                     }))
-                    .child(format!("[{}] {}", format_time_secs(*ts), text)),
+                    .child(format!("[{}] {}", format_time_secs(ts), text)),
             );
         }
     }
 
+    let kw_placeholder = if kw_draft.is_empty() {
+        if kw_active {
+            "输入屏蔽词后按 Enter 添加…".to_string()
+        } else {
+            "+ 添加屏蔽关键词…".to_string()
+        }
+    } else {
+        format!("{kw_draft}▏")
+    };
+    let search_placeholder = if search_raw.is_empty() {
+        if search_active {
+            "搜索弹幕时间轴…".to_string()
+        } else {
+            "点击搜索弹幕时间轴…".to_string()
+        }
+    } else if search_active {
+        format!("{search_raw}▏")
+    } else {
+        search_raw.to_string()
+    };
+
     div()
         .flex_1()
+        .min_h_0()
         .flex()
         .flex_col()
         .gap_2()
@@ -449,6 +639,14 @@ fn render_danmaku_tab(
         .child(opacity_row)
         .child(div().text_xs().text_color(text_secondary).child("显示区域"))
         .child(area_row)
+        .child(
+            div()
+                .text_xs()
+                .text_color(text_secondary)
+                .child("字号 / 速度"),
+        )
+        .child(font_row)
+        .child(speed_row)
         .child(
             div()
                 .flex()
@@ -507,12 +705,72 @@ fn render_danmaku_tab(
         )
         .child(
             div()
+                .id("dm-kw-input")
+                .px_2()
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(rgba(0x0000_0028))
+                .border_1()
+                .border_color(if kw_active { accent } else { border })
+                .cursor_pointer()
+                .text_xs()
+                .text_color(if kw_draft.is_empty() {
+                    text_secondary
+                } else {
+                    text_primary
+                })
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.set_active_text_input(Some(TextInputTarget::DanmakuKeyword), cx);
+                }))
+                .child(kw_placeholder),
+        )
+        .when(!cfg.keyword_filters.is_empty(), |col| col.child(kw_chips))
+        .child(
+            div()
                 .pt_2()
                 .border_t_1()
                 .border_color(border)
-                .text_xs()
-                .text_color(text_secondary)
-                .child("时间轴预览（点击跳转）"),
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .id("dm-search-box")
+                        .flex_1()
+                        .px_2()
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(rgba(0x0000_0028))
+                        .border_1()
+                        .border_color(if search_active { accent } else { border })
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(if search_raw.is_empty() {
+                            text_secondary
+                        } else {
+                            text_primary
+                        })
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.set_active_text_input(Some(TextInputTarget::DanmakuSearch), cx);
+                        }))
+                        .child(search_placeholder),
+                )
+                .when(!search_raw.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .id("dm-search-clear")
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(text_secondary)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.clear_danmaku_search(cx);
+                            }))
+                            .child("✕"),
+                    )
+                }),
         )
         .child(timeline)
 }
@@ -528,19 +786,40 @@ fn render_enhance_tab(
 ) -> impl IntoElement {
     let enh = view.enhance_state();
     let dst = view.last_video_px();
+    let warn_color = rgba(0xF59E_0BFF);
 
-    let scale_hint = if !enh.upscaler.requires_upscale_threshold() {
-        "当前状态：原生渲染（无超分 Pass）".to_string()
-    } else if let Some((sw, sh)) = enh.video_src_size {
-        let ratio = (f64::from(dst[0]) / f64::from(sw.max(1)))
-            .min(f64::from(dst[1]) / f64::from(sh.max(1)));
-        if enh.upscaler.is_upscale_pass_active(sw, sh, dst[0], dst[1]) {
-            format!("实际生效：已激活超分 Pass（缩放 {ratio:.2}× > 1.2×）")
-        } else {
-            format!("待激活：当前缩放 {ratio:.2}×（≤ 1.2×），放大或全屏后生效")
+    let (scale_hint, is_warn) = match &enh.upscaler_state {
+        UpscalerLoadState::Off => ("当前状态：原生渲染（无超分 Pass）".to_string(), false),
+        UpscalerLoadState::MissingFiles(files) => {
+            let first = files.first().map(String::as_str).unwrap_or("*.glsl");
+            (
+                format!("缺少着色器资源：{first}（请放入 shaders/ 目录）"),
+                true,
+            )
         }
-    } else {
-        "已选预设：待播放视频后判定缩放倍率".to_string()
+        UpscalerLoadState::LoadFailed(err) => (format!("着色器加载失败：{err}"), true),
+        UpscalerLoadState::Loaded => {
+            if !enh.upscaler.requires_upscale_threshold() {
+                ("已加载自定义着色器".to_string(), false)
+            } else if let Some((sw, sh)) = enh.video_src_size {
+                let min_r = enh.upscaler.min_scale_ratio();
+                let ratio = (f64::from(dst[0]) / f64::from(sw.max(1)))
+                    .min(f64::from(dst[1]) / f64::from(sh.max(1)));
+                if enh.upscaler.is_upscale_pass_active(sw, sh, dst[0], dst[1]) {
+                    (
+                        format!("已加载着色器 · 满足放大条件（{ratio:.2}× > {min_r:.1}×）"),
+                        false,
+                    )
+                } else {
+                    (
+                        format!("已加载着色器 · 等待放大（{ratio:.2}× ≤ {min_r:.1}×）"),
+                        false,
+                    )
+                }
+            } else {
+                ("已加载着色器 · 待播放视频后判定缩放倍率".to_string(), false)
+            }
+        }
     };
 
     let pill = |id: &'static str, label: &'static str, active: bool| {
@@ -592,7 +871,11 @@ fn render_enhance_tab(
     }
 
     let hdrs = [
-        ("enh-hdr-bt", "bt.2390", HdrToneMappingPreset::AutoBt2390),
+        (
+            "enh-hdr-bt",
+            "自动 (auto)",
+            HdrToneMappingPreset::AutoBt2390,
+        ),
         ("enh-hdr-sp", "spline", HdrToneMappingPreset::Spline),
         ("enh-hdr-ha", "hable", HdrToneMappingPreset::Hable),
         ("enh-hdr-cl", "clip", HdrToneMappingPreset::Clip),
@@ -633,11 +916,14 @@ fn render_enhance_tab(
     );
 
     div()
+        .id("enhance-scroll")
         .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(view.enhance_scroll())
         .flex()
         .flex_col()
         .gap_2()
-        .overflow_hidden()
         .child(
             div()
                 .text_xs()
@@ -645,7 +931,12 @@ fn render_enhance_tab(
                 .child("超分预设（2× 互斥防过载）"),
         )
         .child(up_row)
-        .child(div().text_xs().text_color(accent).child(scale_hint))
+        .child(
+            div()
+                .text_xs()
+                .text_color(if is_warn { warn_color } else { accent })
+                .child(scale_hint),
+        )
         .child(
             div()
                 .text_xs()
@@ -733,9 +1024,29 @@ fn render_enhance_tab(
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.dispatch_command(PlayerCommand::ToggleAutoSkip, cx);
                             })),
+                        )
+                        .child(
+                            pill(
+                                "enh-remember-video",
+                                if enh.remember_per_video_prefs {
+                                    "☑ 记住单视频轨道/跳过"
+                                } else {
+                                    "☐ 记住单视频轨道/跳过"
+                                },
+                                enh.remember_per_video_prefs,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.dispatch_command(PlayerCommand::ToggleRememberPerVideo, cx);
+                            })),
                         ),
                 ),
         )
+        .when_some(enh.cross_adapter_warning.clone(), |col, msg| {
+            col.child(div().text_xs().text_color(warn_color).child(msg))
+        })
+        .when_some(enh.config_warning.clone(), |col, msg| {
+            col.child(div().text_xs().text_color(warn_color).child(msg))
+        })
         .child(
             div()
                 .pt_2()

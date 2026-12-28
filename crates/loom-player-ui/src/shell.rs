@@ -1,6 +1,7 @@
 //! Pure GPUI single-page player shell orchestrating orthogonal [`ViewState`],
-//! three right-hand sidebars, Bilibili shortcuts, 2.5s HUD auto-hide, dynamic video resize,
-//! and `gpui_renderer_d3d11::video_layer`.
+//! three right-hand sidebars, Bilibili shortcuts, 2.5s HUD auto-hide, drag-to-seek,
+//! async thumbnail backfill, decoupled hold-2x timer + focus-loss cancel, and
+//! `gpui_renderer_d3d11::video_layer`.
 
 use crate::bottom_bar::{
     render_active_popover, render_bottom_controls, render_danmaku_bar, render_osd_toast,
@@ -14,15 +15,16 @@ use crate::tokens::{GlassTokens, ThemeMode, ThemeTokens};
 use crate::top_bar::render_top_bar;
 use gpui::{
     Context, ExternalPaths, FocusHandle, Image, ImageFormat, KeyDownEvent, KeyUpEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Window, div, prelude::*, px, rgba,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollHandle, Subscription, Window, div,
+    prelude::*, px, rgba,
 };
 use gpui_renderer_d3d11::video_layer::{
     self, AcquireFrameFn, GlassBlurRect, OnPresentedFn, VideoFrameState,
 };
 use loom_player_core::danmaku::DanmakuSettings;
 use loom_player_core::playback::{
-    DEFAULT_SEEK_STEP_SECS, HoldSpeedAction, HoldSpeedController, HudAutoHide, PlaybackSnapshot,
-    clamp_speed, format_time_secs,
+    DEFAULT_SEEK_STEP_SECS, HOLD_SPEED_THRESHOLD, HoldSpeedAction, HoldSpeedController,
+    HudAutoHide, PlaybackSnapshot, clamp_speed, format_time_secs,
 };
 use loom_player_core::presets::{
     GpuPreference, HdrToneMappingPreset, InterpolationPreset, UpscalerPreset,
@@ -36,7 +38,9 @@ pub const TOP_BAR_HEIGHT_PX: f32 = 40.0;
 pub const SIDEBAR_WIDTH_PX: f32 = 300.0;
 pub const BOTTOM_BAR_HEIGHT_PX: f32 = 56.0;
 pub const DANMAKU_BAR_HEIGHT_PX: f32 = 44.0;
-const OSD_TOAST_DURATION: Duration = Duration::from_millis(1400);
+const OSD_TOAST_DURATION: Duration = Duration::from_millis(1800);
+const DRAG_SEEK_THROTTLE: Duration = Duration::from_millis(65);
+const THUMB_BUCKET_SECS: u64 = 2;
 
 pub type OnVideoResizeFn = Arc<dyn Fn(u32, u32) + Send + Sync>;
 pub type OnRequestThumbnailFn = Arc<dyn Fn(f64) -> Option<Arc<Vec<u8>>> + Send + Sync>;
@@ -61,6 +65,7 @@ pub enum PlayerCommand {
     NextEpisode,
     PrevEpisode,
     ToggleAutoNext,
+    ToggleRememberPerVideo,
     LoadDanmakuDialog,
     UpdateDanmakuSettings(DanmakuSettings),
     SetPrimarySub(Option<i64>),
@@ -95,6 +100,13 @@ pub enum ActivePopover {
     Audio,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextInputTarget {
+    PlaylistFilter,
+    DanmakuKeyword,
+    DanmakuSearch,
+}
+
 pub struct PlayerShellConfig {
     pub hwnd_raw: isize,
     pub media_title: String,
@@ -103,6 +115,9 @@ pub struct PlayerShellConfig {
     pub initial_view_state: ViewState,
     pub theme_mode: ThemeMode,
     pub blur_enabled: bool,
+    pub double_click_fullscreen: bool,
+    pub reduced_motion: bool,
+    pub initial_toast: Option<String>,
     pub continue_watching: Option<ContinueWatchingHint>,
     pub acquire_frame: AcquireFrameFn,
     pub on_presented: Option<OnPresentedFn>,
@@ -113,12 +128,16 @@ pub struct PlayerShellConfig {
 
 pub struct PlayerShellView {
     focus_handle: FocusHandle,
+    _activation_sub: Subscription,
+    _blur_sub: Subscription,
     hwnd_raw: isize,
     media_title: String,
     adapter_name: String,
     view_state: ViewState,
     theme_mode: ThemeMode,
     blur_enabled: bool,
+    double_click_fullscreen: bool,
+    reduced_motion: bool,
     snapshot: PlaybackSnapshot,
     tracks: TrackState,
     danmaku: DanmakuUiState,
@@ -126,14 +145,26 @@ pub struct PlayerShellView {
     episodes: Vec<EpisodeEntry>,
     current_episode: Option<PathBuf>,
     playlist_reversed: bool,
+    playlist_filter: String,
+    playlist_scroll: ScrollHandle,
+    danmaku_keyword_draft: String,
+    danmaku_search: String,
+    danmaku_scroll: ScrollHandle,
+    enhance_scroll: ScrollHandle,
+    active_text_input: Option<TextInputTarget>,
     auto_next: bool,
     continue_watching: Option<ContinueWatchingHint>,
     active_popover: ActivePopover,
     show_remaining_time: bool,
     timeline_hovered: bool,
+    is_seeking: bool,
+    drag_seek_secs: Option<f64>,
+    drag_seek_geom: (f32, f32, f64),
+    last_drag_seek_at: Option<Instant>,
     hover_seek_preview: Option<(f32, f64, Option<Arc<Image>>)>,
     hud_auto_hide: HudAutoHide,
     hold_speed: HoldSpeedController,
+    hold_speed_epoch: u64,
     osd_toast: Option<(String, Instant)>,
     acquire_frame: AcquireFrameFn,
     on_presented: Option<OnPresentedFn>,
@@ -146,19 +177,35 @@ pub struct PlayerShellView {
 }
 
 impl PlayerShellView {
-    pub fn new(config: PlayerShellConfig, cx: &mut Context<Self>) -> Self {
+    pub fn new(config: PlayerShellConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        let activation_sub = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.cancel_transient_interactions(cx);
+            }
+        });
+        let blur_sub = cx.on_blur(&focus_handle, window, |view, _window, cx| {
+            view.cancel_transient_interactions(cx);
+        });
         let enhance = EnhanceUiState {
             adapter_luid: config.adapter_luid,
             ..Default::default()
         };
+        let osd_toast = config
+            .initial_toast
+            .map(|msg| (msg, Instant::now() + Duration::from_secs(5)));
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle,
+            _activation_sub: activation_sub,
+            _blur_sub: blur_sub,
             hwnd_raw: config.hwnd_raw,
             media_title: config.media_title,
             adapter_name: config.adapter_name,
             view_state: config.initial_view_state,
             theme_mode: config.theme_mode,
             blur_enabled: config.blur_enabled,
+            double_click_fullscreen: config.double_click_fullscreen,
+            reduced_motion: config.reduced_motion,
             snapshot: PlaybackSnapshot::default(),
             tracks: TrackState::default(),
             danmaku: DanmakuUiState::default(),
@@ -166,15 +213,27 @@ impl PlayerShellView {
             episodes: Vec::new(),
             current_episode: None,
             playlist_reversed: false,
+            playlist_filter: String::new(),
+            playlist_scroll: ScrollHandle::new(),
+            danmaku_keyword_draft: String::new(),
+            danmaku_search: String::new(),
+            danmaku_scroll: ScrollHandle::new(),
+            enhance_scroll: ScrollHandle::new(),
+            active_text_input: None,
             auto_next: true,
             continue_watching: config.continue_watching,
             active_popover: ActivePopover::None,
             show_remaining_time: false,
             timeline_hovered: false,
+            is_seeking: false,
+            drag_seek_secs: None,
+            drag_seek_geom: (16.0, 200.0, 0.0),
+            last_drag_seek_at: None,
             hover_seek_preview: None,
             hud_auto_hide: HudAutoHide::default(),
             hold_speed: HoldSpeedController::default(),
-            osd_toast: None,
+            hold_speed_epoch: 0,
+            osd_toast,
             acquire_frame: config.acquire_frame,
             on_presented: config.on_presented,
             on_video_resize: config.on_video_resize,
@@ -211,12 +270,24 @@ impl PlayerShellView {
         self.blur_enabled
     }
 
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
     pub fn view_state(&self) -> ViewState {
         self.view_state
     }
 
     pub fn snapshot(&self) -> &PlaybackSnapshot {
         &self.snapshot
+    }
+
+    pub fn displayed_position_secs(&self) -> f64 {
+        self.drag_seek_secs.unwrap_or(self.snapshot.position_secs)
+    }
+
+    pub fn is_seeking(&self) -> bool {
+        self.is_seeking
     }
 
     pub fn track_state(&self) -> &TrackState {
@@ -241,6 +312,67 @@ impl PlayerShellView {
 
     pub fn playlist_reversed(&self) -> bool {
         self.playlist_reversed
+    }
+
+    pub fn playlist_filter(&self) -> &str {
+        &self.playlist_filter
+    }
+
+    pub fn playlist_scroll(&self) -> &ScrollHandle {
+        &self.playlist_scroll
+    }
+
+    pub fn danmaku_keyword_draft(&self) -> &str {
+        &self.danmaku_keyword_draft
+    }
+
+    pub fn danmaku_search(&self) -> &str {
+        &self.danmaku_search
+    }
+
+    pub fn danmaku_scroll(&self) -> &ScrollHandle {
+        &self.danmaku_scroll
+    }
+
+    pub fn enhance_scroll(&self) -> &ScrollHandle {
+        &self.enhance_scroll
+    }
+
+    pub fn active_text_input(&self) -> Option<TextInputTarget> {
+        self.active_text_input
+    }
+
+    pub fn set_active_text_input(
+        &mut self,
+        target: Option<TextInputTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_text_input = target;
+        cx.notify();
+    }
+
+    pub fn clear_playlist_filter(&mut self, cx: &mut Context<Self>) {
+        self.playlist_filter.clear();
+        if self.active_text_input == Some(TextInputTarget::PlaylistFilter) {
+            self.active_text_input = None;
+        }
+        cx.notify();
+    }
+
+    pub fn clear_danmaku_search(&mut self, cx: &mut Context<Self>) {
+        self.danmaku_search.clear();
+        if self.active_text_input == Some(TextInputTarget::DanmakuSearch) {
+            self.active_text_input = None;
+        }
+        cx.notify();
+    }
+
+    pub fn remove_danmaku_keyword(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let mut next = self.danmaku.settings.clone();
+        if idx < next.keyword_filters.len() {
+            next.keyword_filters.remove(idx);
+            self.dispatch_command(PlayerCommand::UpdateDanmakuSettings(next), cx);
+        }
     }
 
     pub fn auto_next(&self) -> bool {
@@ -274,6 +406,109 @@ impl PlayerShellView {
         cx.notify();
     }
 
+    /// Backfills a newly extracted thumbnail image into an already-visible stationary hover card.
+    pub fn on_thumbnail_ready(
+        &mut self,
+        path: &Path,
+        bucket_secs: u64,
+        png_bytes: Arc<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current_episode.as_deref() != Some(path) {
+            return;
+        }
+        let Some((x_px, secs, _)) = self.hover_seek_preview else {
+            return;
+        };
+        let hovered_bucket =
+            ((secs.max(0.0).floor() as u64) / THUMB_BUCKET_SECS) * THUMB_BUCKET_SECS;
+        if hovered_bucket == bucket_secs {
+            let img = Arc::new(Image::from_bytes(ImageFormat::Png, (*png_bytes).clone()));
+            self.hover_seek_preview = Some((x_px, secs, Some(img)));
+            cx.notify();
+        }
+    }
+
+    pub fn begin_seek_drag(
+        &mut self,
+        raw_x: f32,
+        bar_left_x: f32,
+        track_w: f32,
+        duration_secs: f64,
+        cx: &mut Context<Self>,
+    ) {
+        if duration_secs <= 0.0 {
+            return;
+        }
+        self.is_seeking = true;
+        self.drag_seek_geom = (bar_left_x, track_w.max(1.0), duration_secs);
+        let ratio = ((raw_x - bar_left_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+        let secs = f64::from(ratio) * duration_secs;
+        self.drag_seek_secs = Some(secs);
+        self.last_drag_seek_at = Some(Instant::now());
+        self.update_timeline_hover_pos(raw_x, secs, cx);
+        self.dispatch_command(PlayerCommand::SeekAbsolute(secs), cx);
+    }
+
+    pub fn update_seek_drag(&mut self, raw_x: f32, cx: &mut Context<Self>) {
+        if !self.is_seeking {
+            return;
+        }
+        let (bar_left_x, track_w, duration_secs) = self.drag_seek_geom;
+        if duration_secs <= 0.0 {
+            return;
+        }
+        let ratio = ((raw_x - bar_left_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+        let secs = f64::from(ratio) * duration_secs;
+        self.drag_seek_secs = Some(secs);
+        self.update_timeline_hover_pos(raw_x, secs, cx);
+        let now = Instant::now();
+        if self
+            .last_drag_seek_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= DRAG_SEEK_THROTTLE)
+        {
+            self.last_drag_seek_at = Some(now);
+            if let Some(cb) = &self.on_command {
+                cb(PlayerCommand::SeekAbsolute(secs));
+            }
+        }
+    }
+
+    pub fn end_seek_drag(&mut self, cx: &mut Context<Self>) {
+        if !self.is_seeking {
+            return;
+        }
+        self.is_seeking = false;
+        self.last_drag_seek_at = None;
+        if let Some(secs) = self.drag_seek_secs.take() {
+            self.snapshot.position_secs = secs;
+            self.dispatch_command(PlayerCommand::SeekAbsolute(secs), cx);
+        }
+        if !self.timeline_hovered {
+            self.hover_seek_preview = None;
+        }
+        cx.notify();
+    }
+
+    fn cancel_transient_interactions(&mut self, cx: &mut Context<Self>) {
+        self.hold_speed_epoch = self.hold_speed_epoch.wrapping_add(1);
+        if let HoldSpeedAction::RestoreSpeed(spd) = self.hold_speed.cancel() {
+            self.dispatch_command(PlayerCommand::SetSpeed(spd), cx);
+        }
+        if self.is_seeking {
+            self.end_seek_drag(cx);
+        }
+    }
+
+    fn check_hold_speed_timer(&mut self, expected_epoch: u64, cx: &mut Context<Self>) {
+        if self.hold_speed_epoch != expected_epoch {
+            return;
+        }
+        if let HoldSpeedAction::EnterTempSpeed(spd) = self.hold_speed.check_hold(Instant::now()) {
+            self.dispatch_command(PlayerCommand::SetSpeed(spd), cx);
+        }
+    }
+
     pub fn last_video_px(&self) -> [u32; 2] {
         self.last_video_px
     }
@@ -288,7 +523,7 @@ impl PlayerShellView {
         next: PlaybackSnapshot,
         tracks: TrackState,
         danmaku: DanmakuUiState,
-        enhance: EnhanceUiState,
+        mut enhance: EnhanceUiState,
         episodes: Vec<EpisodeEntry>,
         current_episode: Option<PathBuf>,
         auto_next: bool,
@@ -296,27 +531,64 @@ impl PlayerShellView {
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
-        if let HoldSpeedAction::EnterTempSpeed(spd) = self.hold_speed.check_hold(now) {
-            self.dispatch_command(PlayerCommand::SetSpeed(spd), cx);
-        }
+        let mut changed = false;
+
         if self.osd_toast.as_ref().is_some_and(|(_, exp)| now >= *exp) {
             self.osd_toast = None;
+            changed = true;
         }
-        let stats_expanded = self.enhance.stats_expanded;
-        let gpu_restart_hint = self.enhance.gpu_restart_hint;
-        self.snapshot = next;
-        self.tracks = tracks;
-        self.danmaku = danmaku;
-        self.enhance = enhance;
-        self.enhance.stats_expanded = stats_expanded;
-        self.enhance.gpu_restart_hint = gpu_restart_hint;
-        self.episodes = episodes;
-        self.current_episode = current_episode;
-        self.auto_next = auto_next;
-        if let Some(title) = media_title {
+
+        enhance.stats_expanded = self.enhance.stats_expanded;
+        enhance.gpu_restart_hint = self.enhance.gpu_restart_hint || enhance.gpu_restart_hint;
+
+        let episode_changed = self.current_episode != current_episode;
+        if self.snapshot != next {
+            self.snapshot = next;
+            changed = true;
+        }
+        if self.tracks != tracks {
+            self.tracks = tracks;
+            changed = true;
+        }
+        if self.danmaku != danmaku {
+            self.danmaku = danmaku;
+            changed = true;
+        }
+        if self.enhance != enhance {
+            self.enhance = enhance;
+            changed = true;
+        }
+        if self.episodes != episodes {
+            self.episodes = episodes;
+            changed = true;
+        }
+        if episode_changed {
+            self.current_episode = current_episode;
+            changed = true;
+            // Auto-scroll active episode into view when opening/switching.
+            if let Some(ref cur) = self.current_episode {
+                let mut indices: Vec<usize> = (0..self.episodes.len()).collect();
+                if self.playlist_reversed {
+                    indices.reverse();
+                }
+                if let Some(vis_ix) = indices.iter().position(|&i| self.episodes[i].path == *cur) {
+                    self.playlist_scroll.scroll_to_item(vis_ix);
+                }
+            }
+        }
+        if self.auto_next != auto_next {
+            self.auto_next = auto_next;
+            changed = true;
+        }
+        if let Some(title) = media_title
+            && self.media_title != title
+        {
             self.media_title = title;
+            changed = true;
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -390,11 +662,13 @@ impl PlayerShellView {
 
     pub fn set_active_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
         self.view_state.active_tab = tab;
+        self.active_text_input = None;
         cx.notify();
     }
 
     pub fn open_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
         self.hud_auto_hide.bump(Instant::now());
+        self.active_text_input = None;
         self.view_state.activate_tab(tab, self.last_viewport_w);
         cx.notify();
     }
@@ -432,6 +706,9 @@ impl PlayerShellView {
     pub fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
         self.hud_auto_hide.bump(Instant::now());
         self.view_state.drawer_open = !self.view_state.drawer_open;
+        if !self.view_state.drawer_open {
+            self.active_text_input = None;
+        }
         cx.notify();
     }
 
@@ -443,7 +720,7 @@ impl PlayerShellView {
     pub fn set_timeline_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if self.timeline_hovered != hovered {
             self.timeline_hovered = hovered;
-            if !hovered {
+            if !hovered && !self.is_seeking {
                 self.hover_seek_preview = None;
             }
             self.hud_auto_hide.bump(Instant::now());
@@ -468,12 +745,14 @@ impl PlayerShellView {
 
     pub fn toggle_wide(&mut self, cx: &mut Context<Self>) {
         self.hud_auto_hide.bump(Instant::now());
+        self.active_text_input = None;
         self.view_state.toggle_wide();
         cx.notify();
     }
 
     pub fn toggle_window_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hud_auto_hide.bump(Instant::now());
+        self.active_text_input = None;
         let was_fs = self.view_state.fullscreen;
         let was_mini = self.view_state.mini_ontop;
         self.view_state.toggle_window_fill();
@@ -488,6 +767,7 @@ impl PlayerShellView {
 
     pub fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hud_auto_hide.bump(Instant::now());
+        self.active_text_input = None;
         let was_mini = self.view_state.mini_ontop;
         self.view_state.toggle_fullscreen();
         if was_mini && !self.view_state.mini_ontop {
@@ -499,6 +779,7 @@ impl PlayerShellView {
 
     pub fn toggle_mini_ontop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hud_auto_hide.bump(Instant::now());
+        self.active_text_input = None;
         let was_fs = self.view_state.fullscreen;
         self.view_state.toggle_mini_ontop();
         if was_fs && !self.view_state.fullscreen {
@@ -506,6 +787,54 @@ impl PlayerShellView {
         }
         self.dispatch_command(PlayerCommand::SetMiniOnTop(self.view_state.mini_ontop), cx);
         cx.notify();
+    }
+
+    fn handle_text_input_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.active_text_input else {
+            return false;
+        };
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.active_text_input = None;
+            cx.notify();
+            return true;
+        }
+        if key == "enter" {
+            if target == TextInputTarget::DanmakuKeyword {
+                let trimmed = self.danmaku_keyword_draft.trim().to_string();
+                if !trimmed.is_empty() {
+                    let mut next = self.danmaku.settings.clone();
+                    if !next.keyword_filters.iter().any(|k| k == &trimmed) {
+                        next.keyword_filters.push(trimmed);
+                        self.dispatch_command(PlayerCommand::UpdateDanmakuSettings(next), cx);
+                    }
+                }
+                self.danmaku_keyword_draft.clear();
+            }
+            self.active_text_input = None;
+            cx.notify();
+            return true;
+        }
+        let buf = match target {
+            TextInputTarget::PlaylistFilter => &mut self.playlist_filter,
+            TextInputTarget::DanmakuKeyword => &mut self.danmaku_keyword_draft,
+            TextInputTarget::DanmakuSearch => &mut self.danmaku_search,
+        };
+        if key == "backspace" {
+            buf.pop();
+            cx.notify();
+            return true;
+        }
+        if !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && let Some(ch) = &event.keystroke.key_char
+            && !ch.chars().any(char::is_control)
+        {
+            buf.push_str(ch);
+            cx.notify();
+            return true;
+        }
+        true
     }
 
     fn handle_key_down(
@@ -516,6 +845,11 @@ impl PlayerShellView {
     ) {
         let now = Instant::now();
         self.hud_auto_hide.bump(now);
+
+        if self.handle_text_input_key(event, cx) {
+            return;
+        }
+
         let key = event.keystroke.key.as_str();
         let alt = event.keystroke.modifiers.alt;
         let ctrl = event.keystroke.modifiers.control;
@@ -546,11 +880,23 @@ impl PlayerShellView {
                 self.dispatch_command(PlayerCommand::SeekRelative(-DEFAULT_SEEK_STEP_SECS), cx)
             }
             "right" => {
+                let first_press = !event.is_held && !self.hold_speed.is_holding_temp_speed();
                 if let HoldSpeedAction::EnterTempSpeed(spd) =
                     self.hold_speed
                         .on_right_down(now, self.snapshot.speed, event.is_held)
                 {
                     self.dispatch_command(PlayerCommand::SetSpeed(spd), cx);
+                } else if first_press {
+                    // Dedicated one-shot timer independent of UI polling cadence.
+                    self.hold_speed_epoch = self.hold_speed_epoch.wrapping_add(1);
+                    let epoch = self.hold_speed_epoch;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(HOLD_SPEED_THRESHOLD + Duration::from_millis(5))
+                            .await;
+                        let _ = this.update(cx, |v, cx| v.check_hold_speed_timer(epoch, cx));
+                    })
+                    .detach();
                 }
             }
             "up" => self.dispatch_command(PlayerCommand::AdjustVolume(5.0), cx),
@@ -593,6 +939,7 @@ impl PlayerShellView {
 
     fn handle_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key.as_str() == "right" {
+            self.hold_speed_epoch = self.hold_speed_epoch.wrapping_add(1);
             match self.hold_speed.on_right_up() {
                 HoldSpeedAction::RestoreSpeed(spd) => {
                     self.dispatch_command(PlayerCommand::SetSpeed(spd), cx);
@@ -628,8 +975,10 @@ impl Render for PlayerShellView {
         let glass_hud = self.view_state.uses_video_glass_hud();
         let sidebar_docked = self.view_state.is_sidebar_docked(vp_w);
         let drawer_visible = !sidebar_docked && self.view_state.drawer_open;
-        let pinned_hud =
-            drawer_visible || self.active_popover != ActivePopover::None || self.timeline_hovered;
+        let pinned_hud = drawer_visible
+            || self.active_popover != ActivePopover::None
+            || self.timeline_hovered
+            || self.is_seeking;
         let hud_visible =
             self.hud_auto_hide
                 .is_hud_visible(now, glass_hud, self.snapshot.paused, pinned_hud);
@@ -739,12 +1088,22 @@ impl Render for PlayerShellView {
                     v.dispatch_command(PlayerCommand::DropPaths(list), cx);
                 }
             }))
-            .on_mouse_move(cx.listener(|v, _: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
                 v.hud_auto_hide.bump(Instant::now());
-                if v.view_state.uses_video_glass_hud() {
+                if v.is_seeking {
+                    v.update_seek_drag(f32::from(ev.position.x), cx);
+                } else if v.view_state.uses_video_glass_hud() {
                     cx.notify();
                 }
             }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, _: &MouseUpEvent, _, cx| {
+                    if v.is_seeking {
+                        v.end_seek_drag(cx);
+                    }
+                }),
+            )
             .size_full()
             .relative()
             .child(
@@ -767,12 +1126,17 @@ impl Render for PlayerShellView {
                         MouseButton::Left,
                         cx.listener(|v, ev: &MouseDownEvent, window, cx| {
                             v.hud_auto_hide.bump(Instant::now());
+                            v.active_text_input = None;
                             if v.active_popover != ActivePopover::None {
                                 v.active_popover = ActivePopover::None;
                                 cx.notify();
                             }
                             if ev.click_count == 2 {
-                                v.toggle_fullscreen(window, cx);
+                                if v.double_click_fullscreen {
+                                    v.toggle_fullscreen(window, cx);
+                                } else {
+                                    v.dispatch_command(PlayerCommand::TogglePause, cx);
+                                }
                             }
                         }),
                     )

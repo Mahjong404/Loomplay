@@ -6,6 +6,7 @@ use loom_player_core::presets::{
     GpuPreference, HdrToneMappingPreset, InterpolationPreset, UpscalerPreset,
 };
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EpisodeEntry {
@@ -39,13 +40,24 @@ pub struct DanmakuUiState {
     pub settings: DanmakuSettings,
     pub total_count: usize,
     pub source_label: Option<String>,
-    /// Lightweight slice of `(start_secs, text)` for the searchable timeline list.
-    pub timeline_entries: Vec<(f64, String)>,
+    /// Full O(1)-shared list of `(start_secs, text)` so search covers the entire danmaku file.
+    pub timeline_entries: Arc<Vec<(f64, String)>>,
+}
+
+/// Honest runtime status of the currently selected upscaler shader preset.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpscalerLoadState {
+    #[default]
+    Off,
+    Loaded,
+    MissingFiles(Vec<String>),
+    LoadFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnhanceUiState {
     pub upscaler: UpscalerPreset,
+    pub upscaler_state: UpscalerLoadState,
     pub interpolation: InterpolationPreset,
     pub hdr: HdrToneMappingPreset,
     pub brightness: i32,
@@ -54,6 +66,9 @@ pub struct EnhanceUiState {
     pub gamma: i32,
     pub gpu_preference: GpuPreference,
     pub gpu_restart_hint: bool,
+    pub cross_adapter_warning: Option<String>,
+    pub config_warning: Option<String>,
+    pub remember_per_video_prefs: bool,
     pub stats_expanded: bool,
     pub video_src_size: Option<(u32, u32)>,
     pub intro_end_secs: Option<f64>,
@@ -70,6 +85,7 @@ impl Default for EnhanceUiState {
     fn default() -> Self {
         Self {
             upscaler: UpscalerPreset::None,
+            upscaler_state: UpscalerLoadState::Off,
             interpolation: InterpolationPreset::Off,
             hdr: HdrToneMappingPreset::AutoBt2390,
             brightness: 0,
@@ -78,6 +94,9 @@ impl Default for EnhanceUiState {
             gamma: 0,
             gpu_preference: GpuPreference::Auto,
             gpu_restart_hint: false,
+            cross_adapter_warning: None,
+            config_warning: None,
+            remember_per_video_prefs: true,
             stats_expanded: false,
             video_src_size: None,
             intro_end_secs: None,
