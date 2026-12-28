@@ -1,13 +1,24 @@
 //! Asynchronous bounded-LRU hover thumbnail extractor (zero `gpui` / zero `thumbfast.lua`).
 //!
-//! Runs off the main playback thread and caps memory strictly at `MAX_CACHE_ENTRIES` small PNG
-//! frames (`240px` wide) quantized to 2-second buckets so timeline scrubbing stays responsive.
+//! Runs on a single dedicated worker thread that coalesces rapid timeline scrubbing to the
+//! latest hover bucket, sets `CREATE_NO_WINDOW` on Windows (zero console flashes), notifies
+//! the UI immediately when a frame finishes extracting, and caps memory strictly at
+//! `MAX_CACHE_ENTRIES` small PNG frames (`240px` wide).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const MAX_THUMB_CACHE_ENTRIES: usize = 48;
 pub const THUMB_BUCKET_SECS: u64 = 2;
@@ -87,92 +98,230 @@ impl BoundedThumbLru {
 
 struct ThumbPipelineInner {
     cache: BoundedThumbLru,
+    /// Latest coalesced hover request waiting for the single worker thread.
+    pending: Option<ThumbKey>,
+    /// Key currently being extracted by the worker thread.
     in_flight: Option<ThumbKey>,
     last_request_at: Option<Instant>,
+    shutdown: bool,
 }
 
-/// Non-blocking thumbnail cache with 60ms debounce and isolated background extraction.
+/// Resolves `ffmpeg.exe` in strict priority order:
+/// 1. `<exe_dir>/ffmpeg.exe` (bundled portable package)
+/// 2. `<data_root>/bin/ffmpeg.exe` (isolated Loomplay data root)
+/// 3. `ffmpeg` on system `PATH`
+pub fn resolve_ffmpeg_executable(data_root: Option<&Path>) -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let bundled = dir.join("ffmpeg.exe");
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+    if let Some(root) = data_root {
+        let local = root.join("bin").join("ffmpeg.exe");
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+    // Probe PATH without flashing a console window.
+    let mut probe = Command::new("ffmpeg");
+    probe.arg("-version");
+    #[cfg(windows)]
+    probe.creation_flags(CREATE_NO_WINDOW);
+    if probe
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        Some(PathBuf::from("ffmpeg"))
+    } else {
+        None
+    }
+}
+
+/// Non-blocking thumbnail cache with single-worker concurrency bound, request coalescing,
+/// 60ms debounce, and async completion notifications to repaint stationary hover cards.
 pub struct ThumbnailService {
-    inner: Arc<Mutex<ThumbPipelineInner>>,
+    inner: Arc<(Mutex<ThumbPipelineInner>, Condvar)>,
+    ffmpeg_available: Arc<AtomicBool>,
+    ready_rx: async_channel::Receiver<(ThumbKey, Arc<Vec<u8>>)>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Default for ThumbnailService {
     fn default() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(ThumbPipelineInner {
-                cache: BoundedThumbLru::new(MAX_THUMB_CACHE_ENTRIES),
-                in_flight: None,
-                last_request_at: None,
-            })),
-        }
+        Self::new(None)
     }
 }
 
 impl ThumbnailService {
-    /// Looks up a quantized thumbnail immediately; if absent and debounce elapsed, schedules
-    /// one lightweight background extraction without blocking the UI or main mpv thread.
+    pub fn new(data_root: Option<PathBuf>) -> Self {
+        let ffmpeg_bin = resolve_ffmpeg_executable(data_root.as_deref());
+        let ffmpeg_available = Arc::new(AtomicBool::new(ffmpeg_bin.is_some()));
+        let inner = Arc::new((
+            Mutex::new(ThumbPipelineInner {
+                cache: BoundedThumbLru::new(MAX_THUMB_CACHE_ENTRIES),
+                pending: None,
+                in_flight: None,
+                last_request_at: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let (ready_tx, ready_rx) = async_channel::bounded::<(ThumbKey, Arc<Vec<u8>>)>(8);
+
+        let worker = if let Some(ffmpeg_path) = ffmpeg_bin {
+            let shared = inner.clone();
+            let avail = ffmpeg_available.clone();
+            std::thread::Builder::new()
+                .name("loomplay-thumb-worker".to_string())
+                .spawn(move || {
+                    loop {
+                        let key = {
+                            let (lock, cvar) = &*shared;
+                            let mut g = lock.lock().unwrap();
+                            loop {
+                                if g.shutdown {
+                                    return;
+                                }
+                                if let Some(next_ready) = g.last_request_at
+                                    && g.pending.is_some()
+                                {
+                                    let elapsed = next_ready.elapsed();
+                                    if elapsed < THUMB_DEBOUNCE {
+                                        let wait = THUMB_DEBOUNCE - elapsed;
+                                        let (guard, _) = cvar.wait_timeout(g, wait).unwrap();
+                                        g = guard;
+                                        continue;
+                                    }
+                                }
+                                if let Some(next) = g.pending.take() {
+                                    g.in_flight = Some(next.clone());
+                                    break next;
+                                }
+                                g = cvar.wait(g).unwrap();
+                            }
+                        };
+
+                        let extracted =
+                            extract_thumbnail_png(&ffmpeg_path, &key.path, key.bucket_secs);
+                        let mut g = shared.0.lock().unwrap();
+                        if g.in_flight.as_ref() == Some(&key) {
+                            g.in_flight = None;
+                        }
+                        match extracted {
+                            ExtractResult::Png(bytes) => {
+                                let arc = Arc::new(bytes);
+                                g.cache.insert(key.clone(), arc.clone());
+                                drop(g);
+                                let _ = ready_tx.try_send((key, arc));
+                            }
+                            ExtractResult::MissingBinary => {
+                                avail.store(false, Ordering::Release);
+                                g.pending = None;
+                                return;
+                            }
+                            ExtractResult::Failed => {}
+                        }
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+
+        Self {
+            inner,
+            ffmpeg_available,
+            ready_rx,
+            worker: Mutex::new(worker),
+        }
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.ffmpeg_available.load(Ordering::Acquire)
+    }
+
+    /// Channel delivering freshly extracted `(ThumbKey, PNG bytes)` so UI can update a
+    /// stationary hover preview immediately without requiring another mouse move.
+    pub fn ready_rx(&self) -> async_channel::Receiver<(ThumbKey, Arc<Vec<u8>>)> {
+        self.ready_rx.clone()
+    }
+
+    /// Looks up a quantized thumbnail immediately; if absent, coalesces a single background
+    /// extraction request onto the bounded worker thread.
     pub fn lookup_or_request(&self, path: &Path, secs: f64) -> Option<Arc<Vec<u8>>> {
         let key = ThumbKey::quantize(path, secs);
-        let mut g = self.inner.lock().unwrap();
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap();
         if let Some(hit) = g.cache.get(&key) {
             return Some(hit);
         }
-        let now = Instant::now();
-        if g.in_flight.as_ref() == Some(&key) {
+        if !self.ffmpeg_available.load(Ordering::Acquire) {
             return None;
         }
-        if g.last_request_at
-            .is_some_and(|t| now.saturating_duration_since(t) < THUMB_DEBOUNCE)
-        {
+        if g.in_flight.as_ref() == Some(&key) || g.pending.as_ref() == Some(&key) {
             return None;
         }
-        g.in_flight = Some(key.clone());
-        g.last_request_at = Some(now);
-        drop(g);
-
-        let inner = self.inner.clone();
-        std::thread::spawn(move || {
-            let extracted = extract_thumbnail_png(&key.path, key.bucket_secs);
-            let mut g = inner.lock().unwrap();
-            if let Some(bytes) = extracted {
-                g.cache.insert(key.clone(), Arc::new(bytes));
-            }
-            if g.in_flight.as_ref() == Some(&key) {
-                g.in_flight = None;
-            }
-        });
+        g.last_request_at = Some(Instant::now());
+        g.pending = Some(key);
+        cvar.notify_one();
         None
     }
 }
 
-fn extract_thumbnail_png(path: &Path, secs: u64) -> Option<Vec<u8>> {
-    let output = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            &secs.to_string(),
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=240:-1",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "png",
-            "pipe:1",
-        ])
-        .output()
-        .ok()?;
-    if output.status.success() && !output.stdout.is_empty() {
-        Some(output.stdout)
-    } else {
-        None
+impl Drop for ThumbnailService {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.inner;
+        lock.lock().unwrap().shutdown = true;
+        cvar.notify_all();
+        if let Some(handle) = self.worker.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+enum ExtractResult {
+    Png(Vec<u8>),
+    MissingBinary,
+    Failed,
+}
+
+fn extract_thumbnail_png(ffmpeg_path: &Path, path: &Path, secs: u64) -> ExtractResult {
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        &secs.to_string(),
+        "-i",
+    ])
+    .arg(path)
+    .args([
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=240:-1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "pipe:1",
+    ]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    match cmd.output() {
+        Ok(output) if output.status.success() && !output.stdout.is_empty() => {
+            ExtractResult::Png(output.stdout)
+        }
+        Ok(_) => ExtractResult::Failed,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => ExtractResult::MissingBinary,
+        Err(_) => ExtractResult::Failed,
     }
 }
 

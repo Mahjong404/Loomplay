@@ -653,41 +653,51 @@ impl VideoLayerPass {
     }
 
     fn poll_completed_gpu_timers(&mut self, ctx: &ID3D11DeviceContext) {
+        // Strict raw-vtable GetData: D3D11 returns S_FALSE (1) while GPU query is still
+        // pending, which windows-rs Result<()> collapses into Ok(()). Only S_OK (0) means ready.
+        unsafe fn get_data_hr<T>(
+            ctx: &ID3D11DeviceContext,
+            query: &ID3D11Query,
+            out: &mut T,
+        ) -> i32 {
+            let hr: HRESULT = unsafe {
+                (Interface::vtable(ctx).GetData)(
+                    Interface::as_raw(ctx),
+                    Interface::as_raw(query),
+                    out as *mut T as *mut std::ffi::c_void,
+                    std::mem::size_of::<T>() as u32,
+                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                )
+            };
+            hr.0
+        }
+
         for slot in &mut self.gpu_timers {
             if !slot.in_flight {
                 continue;
             }
             unsafe {
                 let mut disjoint_data = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
-                let r_d = ctx.GetData(
-                    &slot.disjoint,
-                    Some(&mut disjoint_data as *mut _ as *mut _),
-                    std::mem::size_of::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>() as u32,
-                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
-                );
-                if r_d != Ok(()) {
+                let hr_d = get_data_hr(ctx, &slot.disjoint, &mut disjoint_data);
+                if hr_d == 1 {
+                    continue;
+                }
+                if hr_d < 0 {
+                    slot.in_flight = false;
                     continue;
                 }
                 let mut t_start: u64 = 0;
                 let mut t_end: u64 = 0;
-                let r_s = ctx.GetData(
-                    &slot.start,
-                    Some(&mut t_start as *mut _ as *mut _),
-                    std::mem::size_of::<u64>() as u32,
-                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
-                );
-                let r_e = ctx.GetData(
-                    &slot.end,
-                    Some(&mut t_end as *mut _ as *mut _),
-                    std::mem::size_of::<u64>() as u32,
-                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
-                );
-                if r_s == Ok(()) && r_e == Ok(()) {
+                let hr_s = get_data_hr(ctx, &slot.start, &mut t_start);
+                let hr_e = get_data_hr(ctx, &slot.end, &mut t_end);
+                if hr_s == 0 && hr_e == 0 {
                     slot.in_flight = false;
                     if !disjoint_data.Disjoint.as_bool() && disjoint_data.Frequency > 0 && t_end >= t_start {
                         let us = ((t_end - t_start) as f64 / disjoint_data.Frequency as f64) * 1_000_000.0;
                         push_bounded(&BLUR_GPU_US, us);
                     }
+                } else if hr_s < 0 || hr_e < 0 {
+                    slot.in_flight = false;
                 }
             }
         }

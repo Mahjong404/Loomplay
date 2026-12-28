@@ -3,8 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Minimum output-to-input scale factor required by ArtCNN / Anime4K x2 `//!WHEN` guards.
+/// Default output-to-input scale factor required by ArtCNN / Anime4K / FSRCNNX `//!WHEN` guards.
 pub const UPSCALER_ACTIVATION_RATIO: f64 = 1.2;
+/// Output-to-input scale factor required by CuNNy `//!WHEN` guards.
+pub const CUNNY_ACTIVATION_RATIO: f64 = 1.3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -49,14 +51,25 @@ impl UpscalerPreset {
         )
     }
 
-    /// Distinguishes "selected preset" vs "currently active upscaler pass" in the UI.
+    pub fn min_scale_ratio(&self) -> f64 {
+        match self {
+            Self::CuNny => CUNNY_ACTIVATION_RATIO,
+            Self::AnimeLight | Self::AnimeHigh | Self::ArtCnn | Self::Fsrcnnx => {
+                UPSCALER_ACTIVATION_RATIO
+            }
+            Self::None | Self::Custom(_) => 1.0,
+        }
+    }
+
+    /// Distinguishes "selected preset" vs "meets shader scale threshold" in the UI.
     pub fn is_upscale_pass_active(&self, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
         if !self.requires_upscale_threshold() || src_w == 0 || src_h == 0 {
             return false;
         }
+        let min_ratio = self.min_scale_ratio();
         let rw = f64::from(dst_w) / f64::from(src_w);
         let rh = f64::from(dst_h) / f64::from(src_h);
-        rw > UPSCALER_ACTIVATION_RATIO && rh > UPSCALER_ACTIVATION_RATIO
+        rw > min_ratio && rh > min_ratio
     }
 }
 
@@ -119,7 +132,7 @@ pub enum HdrToneMappingPreset {
 impl HdrToneMappingPreset {
     pub const fn mpv_value(self) -> &'static str {
         match self {
-            Self::AutoBt2390 => "bt.2390",
+            Self::AutoBt2390 => "auto",
             Self::Spline => "spline",
             Self::Hable => "hable",
             Self::Clip => "clip",
@@ -141,10 +154,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upscaler_activation_matches_1_2x_shader_guard() {
+    fn upscaler_activation_matches_per_preset_shader_guard() {
         assert!(!UpscalerPreset::ArtCnn.is_upscale_pass_active(1920, 1080, 1920, 1080));
         assert!(!UpscalerPreset::ArtCnn.is_upscale_pass_active(1920, 1080, 1000, 562));
         assert!(UpscalerPreset::ArtCnn.is_upscale_pass_active(1920, 1080, 2560, 1440));
+        // CuNNy requires > 1.3x scale (1.25x is NOT enough; 1.33x at 1440p IS enough)
+        assert!(!UpscalerPreset::CuNny.is_upscale_pass_active(1920, 1080, 2400, 1350));
+        assert!(UpscalerPreset::CuNny.is_upscale_pass_active(1920, 1080, 2560, 1440));
+        assert_eq!(HdrToneMappingPreset::AutoBt2390.mpv_value(), "auto");
     }
 
     #[test]

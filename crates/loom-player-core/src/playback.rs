@@ -140,6 +140,18 @@ impl HoldSpeedController {
         }
     }
 
+    /// Cancels any active hold (e.g. on window deactivation / focus blur), restoring
+    /// `base_speed` without falsely triggering a short-tap +5s seek.
+    pub fn cancel(&mut self) -> HoldSpeedAction {
+        self.pressed_at = None;
+        if self.active_temp_speed {
+            self.active_temp_speed = false;
+            HoldSpeedAction::RestoreSpeed(self.base_speed)
+        } else {
+            HoldSpeedAction::None
+        }
+    }
+
     pub fn is_holding_temp_speed(&self) -> bool {
         self.active_temp_speed
     }
@@ -217,6 +229,15 @@ mod tests {
         );
         assert!(ctrl.is_holding_temp_speed());
         assert_eq!(ctrl.on_right_up(), HoldSpeedAction::RestoreSpeed(1.25));
+        assert!(!ctrl.is_holding_temp_speed());
+
+        // Window blur while holding 2.0x restores base speed without seeking
+        assert_eq!(ctrl.on_right_down(t0, 1.5, false), HoldSpeedAction::None);
+        assert_eq!(
+            ctrl.check_hold(t0 + Duration::from_millis(300)),
+            HoldSpeedAction::EnterTempSpeed(2.0)
+        );
+        assert_eq!(ctrl.cancel(), HoldSpeedAction::RestoreSpeed(1.5));
         assert!(!ctrl.is_holding_temp_speed());
     }
 

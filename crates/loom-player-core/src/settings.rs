@@ -22,6 +22,7 @@ pub struct Settings {
     pub gpu_preference: GpuPreference,
     pub auto_next: bool,
     pub auto_skip_intervals: bool,
+    pub remember_per_video_prefs: bool,
     pub screenshot_include_subtitles: bool,
     pub double_click_fullscreen: bool,
     pub reduced_motion: bool,
@@ -39,6 +40,7 @@ impl Default for Settings {
             gpu_preference: GpuPreference::Auto,
             auto_next: true,
             auto_skip_intervals: false,
+            remember_per_video_prefs: true,
             screenshot_include_subtitles: false,
             double_click_fullscreen: true,
             reduced_motion: false,
@@ -46,6 +48,14 @@ impl Default for Settings {
             danmaku: DanmakuSettings::default(),
         }
     }
+}
+
+/// Distinguishes a cleanly loaded/fresh config from a parse error so callers never
+/// silently overwrite a user's manually edited file on parse failure.
+#[derive(Debug, Clone)]
+pub struct SettingsLoadOutcome {
+    pub settings: Settings,
+    pub load_error: Option<String>,
 }
 
 impl Settings {
@@ -56,6 +66,19 @@ impl Settings {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("Reading settings from {}", path.display()))?;
         toml::from_str(&raw).with_context(|| format!("Parsing TOML settings {}", path.display()))
+    }
+
+    pub fn load_safe(path: &Path) -> SettingsLoadOutcome {
+        match Self::load_or_default(path) {
+            Ok(settings) => SettingsLoadOutcome {
+                settings,
+                load_error: None,
+            },
+            Err(err) => SettingsLoadOutcome {
+                settings: Self::default(),
+                load_error: Some(format!("{err:#}")),
+            },
+        }
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<()> {
@@ -87,5 +110,15 @@ mod tests {
         let encoded = toml::to_string_pretty(&s).unwrap();
         let decoded: Settings = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded, s);
+    }
+
+    #[test]
+    fn load_safe_surfaces_parse_error_without_silently_hiding_it() {
+        let path = std::env::temp_dir().join("loomplay-test-corrupt-settings.toml");
+        std::fs::write(&path, "theme = [invalid toml").unwrap();
+        let outcome = Settings::load_safe(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(outcome.load_error.is_some());
+        assert_eq!(outcome.settings, Settings::default());
     }
 }

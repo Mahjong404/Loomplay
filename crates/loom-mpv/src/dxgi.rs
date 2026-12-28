@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use loom_player_core::presets::GpuPreference;
 use serde::Serialize;
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HMODULE, HWND, POINT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -15,6 +15,10 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1,
     IDXGIFactory6, IDXGIKeyedMutex,
+};
+use windows::Win32::Graphics::Gdi::{
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
+    MonitorFromWindow,
 };
 use windows::core::{HRESULT, Interface};
 
@@ -125,9 +129,51 @@ pub fn find_adapter_by_luid(
     bail!("No DXGI adapter matching LUID {luid_high:08x}:{luid_low:08x}")
 }
 
+/// Finds the hardware DXGI adapter whose enumerated outputs own `monitor`.
+pub fn find_adapter_for_monitor(
+    factory: &IDXGIFactory6,
+    monitor: HMONITOR,
+) -> Result<Option<(AdapterInfo, IDXGIAdapter1)>> {
+    if monitor.is_invalid() {
+        return Ok(None);
+    }
+    for (info, adapter) in list_adapters(factory)? {
+        if info.is_software {
+            continue;
+        }
+        for out_idx in 0.. {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(out_idx) }) else {
+                break;
+            };
+            if let Ok(desc) = unsafe { output.GetDesc() }
+                && desc.Monitor == monitor
+            {
+                return Ok(Some((info, adapter)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Returns the hardware adapter driving the monitor that currently hosts `hwnd_raw`.
+pub fn adapter_for_hwnd(factory: &IDXGIFactory6, hwnd_raw: isize) -> Option<AdapterInfo> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    find_adapter_for_monitor(factory, monitor)
+        .ok()
+        .flatten()
+        .map(|(info, _)| info)
+}
+
 /// Selects a hardware adapter honoring an optional explicit substring override,
-/// then [`GpuPreference`] (Discrete = highest dedicated VRAM, Integrated = lowest VRAM,
-/// Auto = primary enumerated hardware adapter).
+/// then [`GpuPreference`]:
+/// - `Auto`: prefers the hardware adapter owning the primary startup monitor, falling back to
+///   the first enumerated hardware adapter.
+/// - `Discrete`: highest dedicated VRAM.
+/// - `Integrated`: lowest dedicated VRAM.
 pub fn select_adapter(
     factory: &IDXGIFactory6,
     preference: GpuPreference,
@@ -137,6 +183,13 @@ pub fn select_adapter(
         && !substr.is_empty()
     {
         return find_adapter_by_substr(factory, substr);
+    }
+    if preference == GpuPreference::Auto {
+        let primary_monitor =
+            unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        if let Ok(Some(matched)) = find_adapter_for_monitor(factory, primary_monitor) {
+            return Ok(matched);
+        }
     }
     let hw: Vec<(AdapterInfo, IDXGIAdapter1)> = list_adapters(factory)?
         .into_iter()

@@ -51,6 +51,14 @@ pub fn path_hash_hex(path: &Path) -> String {
     out
 }
 
+/// Distinguishes a cleanly loaded/fresh history store from a parse error so callers never
+/// silently overwrite a user's corrupted `history.json`.
+#[derive(Debug, Clone)]
+pub struct HistoryLoadOutcome {
+    pub store: HistoryStore,
+    pub load_error: Option<String>,
+}
+
 impl HistoryStore {
     pub fn load_or_default(path: &Path) -> Result<Self> {
         if !path.exists() {
@@ -60,6 +68,19 @@ impl HistoryStore {
             .with_context(|| format!("Reading history from {}", path.display()))?;
         serde_json::from_str(&raw)
             .with_context(|| format!("Parsing history JSON from {}", path.display()))
+    }
+
+    pub fn load_safe(path: &Path) -> HistoryLoadOutcome {
+        match Self::load_or_default(path) {
+            Ok(store) => HistoryLoadOutcome {
+                store,
+                load_error: None,
+            },
+            Err(err) => HistoryLoadOutcome {
+                store: Self::default(),
+                load_error: Some(format!("{err:#}")),
+            },
+        }
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<()> {

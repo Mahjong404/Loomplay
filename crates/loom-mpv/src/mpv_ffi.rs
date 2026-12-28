@@ -359,15 +359,15 @@ impl MpvHandle {
         Ok(())
     }
 
-    /// Captures a screenshot via mpv (`video` for pure video frame, `subtitles` for
-    /// video + subtitles + osd-overlay danmaku).
+    /// Captures a screenshot via mpv (`video` for pure video frame, `window` for
+    /// video + subtitles + `osd-overlay` danmaku, falling back to `subtitles` if needed).
     pub fn screenshot_to_file(&self, path: &Path, include_subtitles: bool) -> Result<()> {
-        let mode = if include_subtitles {
-            "subtitles"
-        } else {
-            "video"
-        };
-        self.command(&["screenshot-to-file", &path.to_string_lossy(), mode])
+        let path_str = path.to_string_lossy();
+        if !include_subtitles {
+            return self.command(&["screenshot-to-file", &path_str, "video"]);
+        }
+        self.command(&["screenshot-to-file", &path_str, "window"])
+            .or_else(|_| self.command(&["screenshot-to-file", &path_str, "subtitles"]))
     }
 }
 
