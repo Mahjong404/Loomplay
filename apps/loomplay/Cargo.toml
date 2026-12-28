@@ -1,0 +1,22 @@
+[package]
+name = "loomplay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+gpui_platform_windows.workspace = true
+gpui_renderer_d3d11.workspace = true
+loom-mpv = { path = "../../crates/loom-mpv" }
+loom-player-core = { path = "../../crates/loom-player-core" }
+loom-player-ui = { path = "../../crates/loom-player-ui" }
+raw-window-handle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+
+[lints]
+workspace = true

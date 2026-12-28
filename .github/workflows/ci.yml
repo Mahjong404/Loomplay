@@ -24,9 +24,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       RUST_TARGET: x86_64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Checkout repository (SHA-256)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          REF_SHA: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:$env:GH_TOKEN@github.com/${{ github.repository }}.git"
+          if ($env:PR_NUM) {
+            git fetch --depth=1 origin "refs/pull/$env:PR_NUM/merge"
+          } else {
+            git fetch --depth=1 origin "$env:REF_SHA"
+          }
+          git checkout --detach FETCH_HEAD
 
       - name: Check workspace presence
         id: ws
@@ -60,9 +72,13 @@ jobs:
           $crates = @("loom-player-core", "loom-mpv")
           foreach ($c in $crates) {
             if (Test-Path -LiteralPath "crates/$c/Cargo.toml") {
-              $tree = cargo tree --locked -p $c 2>&1 | Out-String
-              if ($tree -match '\bgpui\b') {
-                Write-Error "INV-01 violation: $c depends on gpui!"
+              $tree = (cargo tree --quiet --prefix none --locked -p $c) | Out-String
+              if ($LASTEXITCODE -ne 0) {
+                Write-Error "cargo tree failed for $c"
+                exit 1
+              }
+              if ($tree -match '(?m)^gpui(\s|_|-)') {
+                Write-Error "INV-01 violation: $c depends on gpui!`n$tree"
                 exit 1
               }
             }
