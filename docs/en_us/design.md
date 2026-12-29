@@ -2,27 +2,14 @@
 
 [简体中文](../zh_cn/design.md) · English
 
-> **Document Role**: This file tracks only **confirmed, upcoming design topics awaiting implementation**. Shipped Phase 1–4 rendering, playback, danmaku, sidebar, and packaging designs live in [Architecture](architecture.md) and [ADR](adr.md); unconfirmed long-term ideas stay in the locally ignored `docs/maybe-todo.md`.
+> **Document Role**: This file tracks only **confirmed, upcoming or actively iterating design topics**. Shipped UI polish, dual-layer materials (Acrylic / Glass / Mica + adjustable opacity), 3-mode view state, unified Classic/Capsule control bar, mpv-style context menu, and Settings modal are archived in [Architecture](architecture.md), [Features](features.md), and [Keys](keys.md); unconfirmed long-term ideas stay in locally ignored `docs/maybe-todo.md`.
 
 ---
 
-## Topic 1: Single-Page UI Visual & Interaction Refinement (Pending Figma Finalization)
+## Topic 1: Figma + Figwright Pixel Refinement & Next UI Iteration
 
-- **Status**: Scheduled immediately after the documentation-system PR; implementation has not started.
-- **Scope**: Visual hierarchy, spacing, radii, typography, iconography, glass tuning, and micro-interaction polish strictly inside `crates/loom-player-ui`. The D3D11 render pipeline, mailbox contracts, and INV-01 boundaries in `loom-player-core` / `loom-mpv` remain unchanged.
-
-### Workflow Constraints
-
-1. **Design First**: Finalize the visual and interaction specification for the single player page (Standard, Wide, Fullscreen glass HUD, three sidebars, bottom popovers, and empty state) in Figma using the Figwright plugin;
-2. **Pure GPUI Implementation**: Hand-implement the finalized design tokens, layout, and states in `crates/loom-player-ui` with pure GPUI `0.3.0` (maintaining zero `Ely-GPUI-Components` dependency);
-3. **Invariant Guardrails**:
-   - Preserve theme-independent `GlassTokens` WCAG AA (`>= 4.5:1`) contrast unit tests on both pure black and pure white video backgrounds;
-   - Keep `blur_rects` empty whenever the HUD auto-hides (`0` GPU blur cost);
-   - Preserve orthogonal `ViewState`, unified `Esc` stack, drag-to-seek, decoupled hold-`→` `2.0x` (with focus-loss cancel), scrollable playlists, and text-input shortcut isolation;
-   - Preserve `reduced_motion` and `double_click_fullscreen` behavior from `settings.toml`.
-
-### Acceptance Criteria
-
-- `./scripts/loomplay-msvc.ps1 -Action All -Release -Locked` passes cleanly (including INV-01, Clippy `-D warnings`, and all unit tests);
-- Manual desktop visual & interaction regression (Dark/Light toggle, 2.5s fullscreen glass auto-hide, long playlist/danmaku scrolling and search, narrow-window drawer collapse, mini always-on-top, and cross-monitor scaling);
-- Once merged to `main`, consolidate durable visual specifications into [Architecture](architecture.md) and remove this completed topic from `design.md`.
+- **Status**: Foundational UI polish is implemented and merged; ready for subsequent Figma refinement in a standalone folder once Figwright is enabled.
+- **Scope & Follow-Up Candidates**:
+  - Continue refining Classic / Capsule bottom bars, hierarchical context menu, Settings modal, and sidebar details from real-device review;
+  - Run an isolated spike evaluating `morpheusicons` pure interpolation core for SVG icon transitions (zero extra `gpui` dependency, zero idle polling, respecting `reduced_motion`);
+  - Preserve all existing invariants: `GlassTokens` WCAG AA (`>= 4.5:1`) unit tests, empty `blur_rects` on HUD auto-hide (`0` GPU blur cost), and INV-01 zero-`gpui` closure.

@@ -1,12 +1,13 @@
 //! Right-hand three-tab sidebar (Playlist / Danmaku / Enhance), rendered as either a
-//! 300px docked solid panel or a frosted-glass overlay drawer.
+//! 300px docked translucent panel (reflecting Win11 Acrylic / Mica + user opacity) or an
+//! over-video Acrylic/Glass/Mica drawer.
 
-use crate::shell::{
-    PlayerCommand, PlayerShellView, SIDEBAR_WIDTH_PX, TOP_BAR_HEIGHT_PX, TextInputTarget,
-};
+use crate::icons::{IconKind, svg_icon};
+use crate::shell::{PlayerCommand, PlayerShellView, TextInputTarget};
 use crate::state::UpscalerLoadState;
-use crate::tokens::{GlassTokens, ThemeTokens};
-use gpui::{Context, IntoElement, div, prelude::*, px, rgba};
+use crate::tokens::{GlassTokens, LayoutTokens, RadiusTokens, ThemeTokens};
+use crate::widgets::{anchored_slider, badge, section_card, status_dot, text_pill};
+use gpui::{Context, IntoElement, Rgba, div, prelude::*, px, rgba};
 use loom_player_core::playback::format_time_secs;
 use loom_player_core::presets::{
     GpuPreference, HdrToneMappingPreset, InterpolationPreset, UpscalerPreset,
@@ -17,14 +18,21 @@ pub fn render_sidebar(
     view: &PlayerShellView,
     cx: &mut Context<PlayerShellView>,
     drawer_visible: bool,
+    vp_w: f32,
 ) -> impl IntoElement {
     let theme = ThemeTokens::for_mode(view.theme_mode());
     let panel_bg = if drawer_visible && view.blur_enabled() {
         rgba(0x0000_0000)
     } else if drawer_visible {
-        rgba(0x1012_18CC)
+        let (_, panel, _, _) =
+            GlassTokens::material_spec(view.material_style(), view.background_opacity());
+        rgba(GlassTokens::rgba_u32(panel))
     } else {
-        rgba(theme.bg_surface)
+        rgba(ThemeTokens::sidebar_bg(
+            view.theme_mode(),
+            view.material_style(),
+            view.background_opacity(),
+        ))
     };
     let text_primary = if drawer_visible {
         rgba(GlassTokens::TEXT_PRIMARY)
@@ -42,11 +50,40 @@ pub fn render_sidebar(
         rgba(theme.accent_primary)
     };
     let selected_bg = if drawer_visible {
-        rgba(0xFFFF_FF22)
+        rgba(GlassTokens::ACTIVE_BG)
     } else {
         rgba(theme.accent_selected)
     };
-    let border = rgba(theme.border_subtle);
+    let hover_bg = if drawer_visible {
+        rgba(GlassTokens::HOVER_BG)
+    } else {
+        rgba(theme.bg_control_hover)
+    };
+    let input_bg = if drawer_visible {
+        rgba(GlassTokens::INPUT_BG)
+    } else {
+        rgba(theme.bg_input)
+    };
+    let card_bg = if drawer_visible {
+        rgba(0xFFFF_FF0C)
+    } else {
+        rgba(theme.bg_chip)
+    };
+    let track_bg = if drawer_visible {
+        rgba(GlassTokens::TRACK_BG)
+    } else {
+        rgba(theme.bg_track)
+    };
+    let border = if drawer_visible {
+        rgba(GlassTokens::BORDER_U32)
+    } else {
+        rgba(theme.border_subtle)
+    };
+    let warn_color = if drawer_visible {
+        rgba(0xF1BC_77FF)
+    } else {
+        rgba(theme.state_blocked)
+    };
     let active_tab = view.view_state().active_tab;
 
     let tab_btn = |id: &'static str, label: &'static str, tab: SidebarTab| {
@@ -55,7 +92,7 @@ pub fn render_sidebar(
             .id(id)
             .flex_1()
             .h(px(30.0))
-            .rounded(px(6.0))
+            .rounded(px(RadiusTokens::MD))
             .flex()
             .items_center()
             .justify_center()
@@ -63,6 +100,7 @@ pub fn render_sidebar(
             .text_xs()
             .text_color(if is_active { accent } else { text_secondary })
             .when(is_active, |d| d.bg(selected_bg))
+            .hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(move |v, _, _, cx| {
                 v.set_active_tab(tab, cx);
             }))
@@ -72,12 +110,13 @@ pub fn render_sidebar(
     let mut root = div()
         .id("right-sidebar")
         .absolute()
-        .top(px(TOP_BAR_HEIGHT_PX))
+        .top(px(LayoutTokens::TOP_BAR_H))
         .right_0()
         .bottom_0()
-        .w(px(SIDEBAR_WIDTH_PX))
+        .w(px(LayoutTokens::SIDEBAR_W))
         .bg(panel_bg)
-        .when(!drawer_visible, |d| d.border_l_1().border_color(border))
+        .border_l_1()
+        .border_color(border)
         .p_3()
         .flex()
         .flex_col()
@@ -104,6 +143,9 @@ pub fn render_sidebar(
             text_secondary,
             accent,
             selected_bg,
+            hover_bg,
+            input_bg,
+            track_bg,
             border,
         )),
         SidebarTab::Danmaku => root.child(render_danmaku_tab(
@@ -113,30 +155,43 @@ pub fn render_sidebar(
             text_secondary,
             accent,
             selected_bg,
+            hover_bg,
+            input_bg,
+            card_bg,
             border,
         )),
         SidebarTab::Enhance => root.child(render_enhance_tab(
             view,
             cx,
+            drawer_visible,
+            vp_w,
             text_primary,
             text_secondary,
             accent,
             selected_bg,
+            hover_bg,
+            card_bg,
+            track_bg,
             border,
+            warn_color,
         )),
     };
 
     root
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_playlist_tab(
     view: &PlayerShellView,
     cx: &mut Context<PlayerShellView>,
-    text_primary: gpui::Rgba,
-    text_secondary: gpui::Rgba,
-    accent: gpui::Rgba,
-    selected_bg: gpui::Rgba,
-    border: gpui::Rgba,
+    text_primary: Rgba,
+    text_secondary: Rgba,
+    accent: Rgba,
+    selected_bg: Rgba,
+    hover_bg: Rgba,
+    input_bg: Rgba,
+    track_bg: Rgba,
+    border: Rgba,
 ) -> impl IntoElement {
     let episodes = view.episodes();
     let current = view.current_episode_path();
@@ -174,6 +229,7 @@ fn render_playlist_tab(
             div()
                 .text_xs()
                 .text_color(text_secondary)
+                .p_2()
                 .child("打开视频或文件夹后自动聚合当前目录剧集"),
         );
     } else if indices.is_empty() {
@@ -181,6 +237,7 @@ fn render_playlist_tab(
             div()
                 .text_xs()
                 .text_color(text_secondary)
+                .p_2()
                 .child("没有匹配的剧集"),
         );
     } else {
@@ -188,60 +245,104 @@ fn render_playlist_tab(
             let ep = &episodes[idx];
             let is_cur = current.is_some_and(|p| p == ep.path.as_path());
             let path = ep.path.clone();
-            let prefix = if is_cur {
-                "▶ "
-            } else if ep.completed {
-                "✓ "
-            } else {
-                ""
-            };
-            let mut tags = String::new();
-            if ep.has_external_sub {
-                tags.push_str(" [字]");
-            }
-            if ep.has_local_danmaku {
-                tags.push_str(" [弹]");
-            }
+            let pct = (ep.progress_ratio.clamp(0.0, 1.0) * 100.0).max(2.0);
             list = list.child(
                 div()
                     .id(("ep-row", idx))
-                    .px_2()
-                    .py(px(6.0))
-                    .rounded(px(6.0))
+                    .relative()
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(RadiusTokens::MD))
                     .cursor_pointer()
                     .when(is_cur, |d| d.bg(selected_bg))
+                    .hover(move |s| s.bg(hover_bg))
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.dispatch_command(PlayerCommand::PlayEpisode(path.clone()), cx);
-                    }))
+                    .gap(px(4.0))
+                    .when(is_cur, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .left(px(2.0))
+                                .top(px(7.0))
+                                .bottom(px(7.0))
+                                .w(px(2.5))
+                                .rounded(px(1.5))
+                                .bg(accent),
+                        )
+                    })
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(if is_cur { accent } else { text_primary })
-                            .child(format!("{prefix}{}{tags}", ep.display_name)),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .when(is_cur, |r| {
+                                        r.child(svg_icon(IconKind::Play, 11.0, accent))
+                                    })
+                                    .when(!is_cur && ep.completed, |r| {
+                                        r.child(svg_icon(IconKind::Check, 11.0, text_secondary))
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_color(if is_cur { accent } else { text_primary })
+                                            .child(ep.display_name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .flex_shrink_0()
+                                    .when(ep.has_external_sub, |r| {
+                                        r.child(badge("字", selected_bg, text_secondary))
+                                    })
+                                    .when(ep.has_local_danmaku, |r| {
+                                        r.child(badge("弹", selected_bg, accent))
+                                    }),
+                            ),
                     )
                     .when(ep.progress_ratio > 0.01, |row| {
-                        let w = (240.0 * ep.progress_ratio.clamp(0.0, 1.0)).max(4.0);
                         row.child(
                             div()
                                 .w_full()
-                                .h(px(2.0))
-                                .rounded(px(1.0))
-                                .bg(rgba(0xFFFF_FF20))
-                                .child(div().h_full().w(px(w)).bg(accent)),
+                                .h(px(2.5))
+                                .rounded(px(1.5))
+                                .bg(track_bg)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(pct / 100.0))
+                                        .rounded(px(1.5))
+                                        .bg(accent),
+                                ),
                         )
-                    }),
+                    })
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.dispatch_command(PlayerCommand::PlayEpisode(path.clone()), cx);
+                    })),
             );
         }
     }
 
     let filter_display = if filter_raw.is_empty() {
         if filter_active {
-            "输入剧集关键词… (Enter/Esc 退出)".to_string()
+            "输入关键词… (Enter/Esc)".to_string()
         } else {
-            "点击按名称筛选剧集…".to_string()
+            "按名称筛选剧集…".to_string()
         }
     } else if filter_active {
         format!("{filter_raw}▏")
@@ -267,14 +368,19 @@ fn render_playlist_tab(
                     div()
                         .id("playlist-sort-btn")
                         .px_2()
-                        .py(px(2.0))
-                        .rounded(px(4.0))
+                        .py(px(3.0))
+                        .rounded(px(RadiusTokens::SM))
                         .cursor_pointer()
                         .bg(selected_bg)
+                        .hover(move |s| s.bg(hover_bg))
+                        .flex()
+                        .items_center()
+                        .gap_1()
                         .text_color(text_primary)
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.toggle_playlist_reversed(cx);
                         }))
+                        .child(svg_icon(IconKind::Sort, 12.0, text_secondary))
                         .child(if reversed { "倒序" } else { "正序" }),
                 ),
         )
@@ -288,12 +394,15 @@ fn render_playlist_tab(
                         .id("playlist-filter-box")
                         .flex_1()
                         .px_2()
-                        .py(px(4.0))
-                        .rounded(px(5.0))
-                        .bg(rgba(0x0000_0028))
+                        .py(px(5.0))
+                        .rounded(px(RadiusTokens::SM))
+                        .bg(input_bg)
                         .border_1()
                         .border_color(if filter_active { accent } else { border })
                         .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
                         .text_xs()
                         .text_color(if filter_raw.is_empty() {
                             text_secondary
@@ -303,22 +412,25 @@ fn render_playlist_tab(
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.set_active_text_input(Some(TextInputTarget::PlaylistFilter), cx);
                         }))
-                        .child(filter_display),
+                        .child(svg_icon(IconKind::Search, 12.0, text_secondary))
+                        .child(div().min_w_0().overflow_hidden().child(filter_display)),
                 )
                 .when(!filter_raw.is_empty(), |row| {
                     row.child(
                         div()
                             .id("playlist-filter-clear")
-                            .px_2()
-                            .py(px(4.0))
-                            .rounded(px(5.0))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(RadiusTokens::SM))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .text_xs()
-                            .text_color(text_secondary)
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.clear_playlist_filter(cx);
                             }))
-                            .child("✕"),
+                            .child(svg_icon(IconKind::Close, 12.0, text_secondary)),
                     )
                 }),
         )
@@ -335,38 +447,49 @@ fn render_playlist_tab(
                 .child(
                     div()
                         .id("playlist-autonext-btn")
+                        .flex()
+                        .items_center()
+                        .gap_1()
                         .cursor_pointer()
                         .text_color(if auto_next { accent } else { text_secondary })
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.dispatch_command(PlayerCommand::ToggleAutoNext, cx);
                         }))
-                        .child(if auto_next {
-                            "☑ 自动连播"
-                        } else {
-                            "☐ 自动连播"
-                        }),
+                        .when(auto_next, |d| {
+                            d.child(svg_icon(IconKind::Check, 12.0, accent))
+                        })
+                        .child("自动连播"),
                 )
                 .child(
                     div()
                         .id("playlist-open-folder-btn")
                         .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1()
                         .text_color(text_secondary)
+                        .hover(move |s| s.text_color(text_primary))
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.dispatch_command(PlayerCommand::OpenFolderDialog, cx);
                         }))
+                        .child(svg_icon(IconKind::Folder, 12.0, text_secondary))
                         .child("切换目录"),
                 ),
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_danmaku_tab(
     view: &PlayerShellView,
     cx: &mut Context<PlayerShellView>,
-    text_primary: gpui::Rgba,
-    text_secondary: gpui::Rgba,
-    accent: gpui::Rgba,
-    selected_bg: gpui::Rgba,
-    border: gpui::Rgba,
+    text_primary: Rgba,
+    text_secondary: Rgba,
+    accent: Rgba,
+    selected_bg: Rgba,
+    hover_bg: Rgba,
+    input_bg: Rgba,
+    card_bg: Rgba,
+    border: Rgba,
 ) -> impl IntoElement {
     let dm = view.danmaku_state();
     let cfg = dm.settings.clone();
@@ -375,41 +498,29 @@ fn render_danmaku_tab(
     let search_active = view.active_text_input() == Some(TextInputTarget::DanmakuSearch);
     let search_raw = view.danmaku_search();
     let search_lc = search_raw.trim().to_ascii_lowercase();
-
-    let pill = |id: &'static str, label: &'static str, active: bool| {
-        div()
-            .id(id)
-            .px_2()
-            .py(px(3.0))
-            .rounded(px(5.0))
-            .cursor_pointer()
-            .text_xs()
-            .text_color(if active { accent } else { text_secondary })
-            .when(active, |d| d.bg(selected_bg))
-            .child(label)
-    };
+    let params_expanded = view.danmaku_params_expanded();
 
     let mut opacity_row = div().flex().items_center().gap_1();
-    for &(label, val) in &[
-        ("40%", 0.40f32),
-        ("70%", 0.70),
-        ("85%", 0.85),
-        ("100%", 1.0),
+    for &(id, label, val) in &[
+        ("dm-op-40", "40%", 0.40f32),
+        ("dm-op-70", "70%", 0.70),
+        ("dm-op-85", "85%", 0.85),
+        ("dm-op-100", "100%", 1.0),
     ] {
         let active = (cfg.opacity - val).abs() < 0.05;
         let mut next = cfg.clone();
         next.opacity = val;
         opacity_row = opacity_row.child(
-            pill(
-                match label {
-                    "40%" => "dm-op-40",
-                    "70%" => "dm-op-70",
-                    "85%" => "dm-op-85",
-                    _ => "dm-op-100",
-                },
+            text_pill(
+                id,
                 label,
                 active,
+                accent,
+                text_secondary,
+                selected_bg,
+                hover_bg,
             )
+            .flex_1()
             .on_click(cx.listener(move |v, _, _, cx| {
                 v.dispatch_command(PlayerCommand::UpdateDanmakuSettings(next.clone()), cx);
             })),
@@ -417,26 +528,26 @@ fn render_danmaku_tab(
     }
 
     let mut area_row = div().flex().items_center().gap_1();
-    for &(label, val) in &[
-        ("1/4", 0.25f32),
-        ("1/2", 0.50),
-        ("3/4", 0.75),
-        ("全屏", 1.0),
+    for &(id, label, val) in &[
+        ("dm-area-25", "1/4", 0.25f32),
+        ("dm-area-50", "1/2", 0.50),
+        ("dm-area-75", "3/4", 0.75),
+        ("dm-area-100", "全屏", 1.0),
     ] {
         let active = (cfg.area_ratio - val).abs() < 0.05;
         let mut next = cfg.clone();
         next.area_ratio = val;
         area_row = area_row.child(
-            pill(
-                match label {
-                    "1/4" => "dm-area-25",
-                    "1/2" => "dm-area-50",
-                    "3/4" => "dm-area-75",
-                    _ => "dm-area-100",
-                },
+            text_pill(
+                id,
                 label,
                 active,
+                accent,
+                text_secondary,
+                selected_bg,
+                hover_bg,
             )
+            .flex_1()
             .on_click(cx.listener(move |v, _, _, cx| {
                 v.dispatch_command(PlayerCommand::UpdateDanmakuSettings(next.clone()), cx);
             })),
@@ -453,11 +564,21 @@ fn render_danmaku_tab(
         let active = (cfg.font_scale - val).abs() < 0.05;
         let mut next = cfg.clone();
         next.font_scale = val;
-        font_row = font_row.child(pill(id, label, active).on_click(cx.listener(
-            move |v, _, _, cx| {
+        font_row = font_row.child(
+            text_pill(
+                id,
+                label,
+                active,
+                accent,
+                text_secondary,
+                selected_bg,
+                hover_bg,
+            )
+            .flex_1()
+            .on_click(cx.listener(move |v, _, _, cx| {
                 v.dispatch_command(PlayerCommand::UpdateDanmakuSettings(next.clone()), cx);
-            },
-        )));
+            })),
+        );
     }
 
     let mut speed_row = div().flex().items_center().gap_1();
@@ -470,11 +591,21 @@ fn render_danmaku_tab(
         let active = (cfg.speed_multiplier - val).abs() < 0.05;
         let mut next = cfg.clone();
         next.speed_multiplier = val;
-        speed_row = speed_row.child(pill(id, label, active).on_click(cx.listener(
-            move |v, _, _, cx| {
+        speed_row = speed_row.child(
+            text_pill(
+                id,
+                label,
+                active,
+                accent,
+                text_secondary,
+                selected_bg,
+                hover_bg,
+            )
+            .flex_1()
+            .on_click(cx.listener(move |v, _, _, cx| {
                 v.dispatch_command(PlayerCommand::UpdateDanmakuSettings(next.clone()), cx);
-            },
-        )));
+            })),
+        );
     }
 
     let mut block_scroll = cfg.clone();
@@ -500,12 +631,16 @@ fn render_danmaku_tab(
                 .rounded(px(4.0))
                 .bg(selected_bg)
                 .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_1()
                 .text_xs()
                 .text_color(text_primary)
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.remove_danmaku_keyword(idx, cx);
                 }))
-                .child(format!("{kw} ✕")),
+                .child(kw.clone())
+                .child(svg_icon(IconKind::Close, 10.0, text_secondary)),
         );
     }
 
@@ -525,19 +660,21 @@ fn render_danmaku_tab(
         .track_scroll(view.danmaku_scroll())
         .flex()
         .flex_col()
-        .gap_1();
+        .gap(px(2.0));
     if dm.timeline_entries.is_empty() {
         timeline = timeline.child(
             div()
                 .text_xs()
                 .text_color(text_secondary)
-                .child("尚未加载弹幕（支持 B 站 .xml 或手动指定 .ass，绝不与双字幕冲突）"),
+                .p_2()
+                .child("尚未加载弹幕（支持 B 站 .xml 或手动指定 .ass，与双字幕完全隔离）"),
         );
     } else if filtered_tl.is_empty() {
         timeline = timeline.child(
             div()
                 .text_xs()
                 .text_color(text_secondary)
+                .p_2()
                 .child("没有匹配的弹幕内容"),
         );
     } else {
@@ -546,13 +683,13 @@ fn render_danmaku_tab(
             timeline = timeline.child(
                 div()
                     .id(("dm-tl", idx))
-                    .px_1()
-                    .py(px(2.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
                     .rounded(px(4.0))
                     .cursor_pointer()
                     .text_xs()
                     .text_color(text_secondary)
-                    .hover(|s| s.bg(rgba(0xFFFF_FF18)))
+                    .hover(move |s| s.bg(hover_bg).text_color(text_primary))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.dispatch_command(PlayerCommand::SeekAbsolute(jump_to), cx);
                     }))
@@ -563,18 +700,18 @@ fn render_danmaku_tab(
 
     let kw_placeholder = if kw_draft.is_empty() {
         if kw_active {
-            "输入屏蔽词后按 Enter 添加…".to_string()
+            "输入屏蔽词按 Enter…".to_string()
         } else {
-            "+ 添加屏蔽关键词…".to_string()
+            "+ 添加屏蔽词…".to_string()
         }
     } else {
         format!("{kw_draft}▏")
     };
     let search_placeholder = if search_raw.is_empty() {
         if search_active {
-            "搜索弹幕时间轴…".to_string()
+            "搜索弹幕…".to_string()
         } else {
-            "点击搜索弹幕时间轴…".to_string()
+            "搜索弹幕时间轴…".to_string()
         }
     } else if search_active {
         format!("{search_raw}▏")
@@ -588,13 +725,15 @@ fn render_danmaku_tab(
         .flex()
         .flex_col()
         .gap_2()
+        // Header row: enable toggle + load local danmaku
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
-                    pill(
+                    text_pill(
                         "dm-toggle-enabled",
                         if cfg.enabled {
                             "弹幕：开 (D)"
@@ -602,6 +741,10 @@ fn render_danmaku_tab(
                             "弹幕：关 (D)"
                         },
                         cfg.enabled,
+                        accent,
+                        text_secondary,
+                        selected_bg,
+                        hover_bg,
                     )
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.dispatch_command(
@@ -611,19 +754,19 @@ fn render_danmaku_tab(
                     })),
                 )
                 .child(
-                    div()
-                        .id("dm-load-btn")
-                        .px_2()
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .bg(selected_bg)
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(text_primary)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.dispatch_command(PlayerCommand::LoadDanmakuDialog, cx);
-                        }))
-                        .child("加载弹幕"),
+                    text_pill(
+                        "dm-load-btn",
+                        "加载弹幕",
+                        false,
+                        accent,
+                        text_primary,
+                        selected_bg,
+                        hover_bg,
+                    )
+                    .bg(card_bg)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.dispatch_command(PlayerCommand::LoadDanmakuDialog, cx);
+                    })),
                 ),
         )
         .child(
@@ -635,101 +778,193 @@ fn render_danmaku_tab(
                     None => "未加载本地弹幕".to_string(),
                 }),
         )
-        .child(div().text_xs().text_color(text_secondary).child("不透明度"))
-        .child(opacity_row)
-        .child(div().text_xs().text_color(text_secondary).child("显示区域"))
-        .child(area_row)
+        // Compact collapsible parameter group (Option A: prioritizes timeline height)
         .child(
-            div()
-                .text_xs()
-                .text_color(text_secondary)
-                .child("字号 / 速度"),
+            section_card(card_bg, border)
+                .child(
+                    div()
+                        .id("dm-params-toggle")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(text_primary)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.toggle_danmaku_params_expanded(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(svg_icon(IconKind::Sliders, 12.0, accent))
+                                .child("样式与屏蔽参数"),
+                        )
+                        .child(svg_icon(
+                            if params_expanded {
+                                IconKind::ChevronDown
+                            } else {
+                                IconKind::ChevronRight
+                            },
+                            12.0,
+                            text_secondary,
+                        )),
+                )
+                .when(params_expanded, |card| {
+                    card.child(div().text_xs().text_color(text_secondary).child("不透明度"))
+                        .child(opacity_row)
+                        .child(div().text_xs().text_color(text_secondary).child("显示区域"))
+                        .child(area_row)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(text_secondary)
+                                .child("字号 / 速度"),
+                        )
+                        .child(font_row)
+                        .child(speed_row)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    text_pill(
+                                        "dm-anti-overlap",
+                                        "防重叠",
+                                        cfg.anti_overlap,
+                                        accent,
+                                        text_secondary,
+                                        selected_bg,
+                                        hover_bg,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |v, _, _, cx| {
+                                            v.dispatch_command(
+                                                PlayerCommand::UpdateDanmakuSettings(
+                                                    anti_overlap.clone(),
+                                                ),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    text_pill(
+                                        "dm-blk-scroll",
+                                        "蔽滚动",
+                                        cfg.block_scroll,
+                                        accent,
+                                        text_secondary,
+                                        selected_bg,
+                                        hover_bg,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |v, _, _, cx| {
+                                            v.dispatch_command(
+                                                PlayerCommand::UpdateDanmakuSettings(
+                                                    block_scroll.clone(),
+                                                ),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    text_pill(
+                                        "dm-blk-top",
+                                        "蔽顶部",
+                                        cfg.block_top,
+                                        accent,
+                                        text_secondary,
+                                        selected_bg,
+                                        hover_bg,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |v, _, _, cx| {
+                                            v.dispatch_command(
+                                                PlayerCommand::UpdateDanmakuSettings(
+                                                    block_top.clone(),
+                                                ),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    text_pill(
+                                        "dm-blk-bot",
+                                        "蔽底部",
+                                        cfg.block_bottom,
+                                        accent,
+                                        text_secondary,
+                                        selected_bg,
+                                        hover_bg,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |v, _, _, cx| {
+                                            v.dispatch_command(
+                                                PlayerCommand::UpdateDanmakuSettings(
+                                                    block_bottom.clone(),
+                                                ),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    text_pill(
+                                        "dm-blk-col",
+                                        "蔽彩色",
+                                        cfg.block_color,
+                                        accent,
+                                        text_secondary,
+                                        selected_bg,
+                                        hover_bg,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |v, _, _, cx| {
+                                            v.dispatch_command(
+                                                PlayerCommand::UpdateDanmakuSettings(
+                                                    block_color.clone(),
+                                                ),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("dm-kw-input")
+                                .px_2()
+                                .py(px(4.0))
+                                .rounded(px(RadiusTokens::SM))
+                                .bg(input_bg)
+                                .border_1()
+                                .border_color(if kw_active { accent } else { border })
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(if kw_draft.is_empty() {
+                                    text_secondary
+                                } else {
+                                    text_primary
+                                })
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.set_active_text_input(
+                                        Some(TextInputTarget::DanmakuKeyword),
+                                        cx,
+                                    );
+                                }))
+                                .child(kw_placeholder),
+                        )
+                        .when(!cfg.keyword_filters.is_empty(), |col| col.child(kw_chips))
+                }),
         )
-        .child(font_row)
-        .child(speed_row)
+        // Timeline search + full scroll area
         .child(
             div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .child(
-                    pill("dm-anti-overlap", "防重叠", cfg.anti_overlap).on_click(cx.listener(
-                        move |v, _, _, cx| {
-                            v.dispatch_command(
-                                PlayerCommand::UpdateDanmakuSettings(anti_overlap.clone()),
-                                cx,
-                            );
-                        },
-                    )),
-                )
-                .child(
-                    pill("dm-blk-scroll", "蔽滚动", cfg.block_scroll).on_click(cx.listener(
-                        move |v, _, _, cx| {
-                            v.dispatch_command(
-                                PlayerCommand::UpdateDanmakuSettings(block_scroll.clone()),
-                                cx,
-                            );
-                        },
-                    )),
-                )
-                .child(
-                    pill("dm-blk-top", "蔽顶部", cfg.block_top).on_click(cx.listener(
-                        move |v, _, _, cx| {
-                            v.dispatch_command(
-                                PlayerCommand::UpdateDanmakuSettings(block_top.clone()),
-                                cx,
-                            );
-                        },
-                    )),
-                )
-                .child(
-                    pill("dm-blk-bot", "蔽底部", cfg.block_bottom).on_click(cx.listener(
-                        move |v, _, _, cx| {
-                            v.dispatch_command(
-                                PlayerCommand::UpdateDanmakuSettings(block_bottom.clone()),
-                                cx,
-                            );
-                        },
-                    )),
-                )
-                .child(
-                    pill("dm-blk-col", "蔽彩色", cfg.block_color).on_click(cx.listener(
-                        move |v, _, _, cx| {
-                            v.dispatch_command(
-                                PlayerCommand::UpdateDanmakuSettings(block_color.clone()),
-                                cx,
-                            );
-                        },
-                    )),
-                ),
-        )
-        .child(
-            div()
-                .id("dm-kw-input")
-                .px_2()
-                .py(px(4.0))
-                .rounded(px(5.0))
-                .bg(rgba(0x0000_0028))
-                .border_1()
-                .border_color(if kw_active { accent } else { border })
-                .cursor_pointer()
-                .text_xs()
-                .text_color(if kw_draft.is_empty() {
-                    text_secondary
-                } else {
-                    text_primary
-                })
-                .on_click(cx.listener(|v, _, _, cx| {
-                    v.set_active_text_input(Some(TextInputTarget::DanmakuKeyword), cx);
-                }))
-                .child(kw_placeholder),
-        )
-        .when(!cfg.keyword_filters.is_empty(), |col| col.child(kw_chips))
-        .child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(border)
                 .flex()
                 .items_center()
                 .gap_1()
@@ -738,12 +973,15 @@ fn render_danmaku_tab(
                         .id("dm-search-box")
                         .flex_1()
                         .px_2()
-                        .py(px(4.0))
-                        .rounded(px(5.0))
-                        .bg(rgba(0x0000_0028))
+                        .py(px(5.0))
+                        .rounded(px(RadiusTokens::SM))
+                        .bg(input_bg)
                         .border_1()
                         .border_color(if search_active { accent } else { border })
                         .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
                         .text_xs()
                         .text_color(if search_raw.is_empty() {
                             text_secondary
@@ -753,160 +991,243 @@ fn render_danmaku_tab(
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.set_active_text_input(Some(TextInputTarget::DanmakuSearch), cx);
                         }))
+                        .child(svg_icon(IconKind::Search, 12.0, text_secondary))
                         .child(search_placeholder),
                 )
                 .when(!search_raw.is_empty(), |row| {
                     row.child(
                         div()
                             .id("dm-search-clear")
-                            .px_2()
-                            .py(px(4.0))
-                            .rounded(px(5.0))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(RadiusTokens::SM))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .text_xs()
-                            .text_color(text_secondary)
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.clear_danmaku_search(cx);
                             }))
-                            .child("✕"),
+                            .child(svg_icon(IconKind::Close, 12.0, text_secondary)),
                     )
                 }),
         )
         .child(timeline)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_enhance_tab(
     view: &PlayerShellView,
     cx: &mut Context<PlayerShellView>,
-    text_primary: gpui::Rgba,
-    text_secondary: gpui::Rgba,
-    accent: gpui::Rgba,
-    selected_bg: gpui::Rgba,
-    border: gpui::Rgba,
+    drawer_visible: bool,
+    vp_w: f32,
+    text_primary: Rgba,
+    text_secondary: Rgba,
+    accent: Rgba,
+    selected_bg: Rgba,
+    hover_bg: Rgba,
+    card_bg: Rgba,
+    track_bg: Rgba,
+    border: Rgba,
+    warn_color: Rgba,
 ) -> impl IntoElement {
+    let theme = ThemeTokens::for_mode(view.theme_mode());
     let enh = view.enhance_state();
     let dst = view.last_video_px();
-    let warn_color = rgba(0xF59E_0BFF);
+    let ok_color = if drawer_visible {
+        rgba(0x81D7_AFFF)
+    } else {
+        rgba(theme.state_done)
+    };
+    let work_color = if drawer_visible {
+        rgba(0x80C6_EDFF)
+    } else {
+        rgba(theme.state_working)
+    };
+    let err_color = if drawer_visible {
+        rgba(0xF496_A6FF)
+    } else {
+        rgba(theme.state_error)
+    };
 
-    let (scale_hint, is_warn) = match &enh.upscaler_state {
-        UpscalerLoadState::Off => ("当前状态：原生渲染（无超分 Pass）".to_string(), false),
+    let (scale_hint, dot_color) = match &enh.upscaler_state {
+        UpscalerLoadState::Off => ("原生渲染（无超分 Pass）".to_string(), text_secondary),
         UpscalerLoadState::MissingFiles(files) => {
             let first = files.first().map(String::as_str).unwrap_or("*.glsl");
-            (
-                format!("缺少着色器资源：{first}（请放入 shaders/ 目录）"),
-                true,
-            )
+            (format!("缺少着色器：{first}"), warn_color)
         }
-        UpscalerLoadState::LoadFailed(err) => (format!("着色器加载失败：{err}"), true),
+        UpscalerLoadState::LoadFailed(err) => (format!("加载失败：{err}"), err_color),
         UpscalerLoadState::Loaded => {
             if !enh.upscaler.requires_upscale_threshold() {
-                ("已加载自定义着色器".to_string(), false)
+                ("已加载自定义着色器".to_string(), ok_color)
             } else if let Some((sw, sh)) = enh.video_src_size {
                 let min_r = enh.upscaler.min_scale_ratio();
                 let ratio = (f64::from(dst[0]) / f64::from(sw.max(1)))
                     .min(f64::from(dst[1]) / f64::from(sh.max(1)));
                 if enh.upscaler.is_upscale_pass_active(sw, sh, dst[0], dst[1]) {
                     (
-                        format!("已加载着色器 · 满足放大条件（{ratio:.2}× > {min_r:.1}×）"),
-                        false,
+                        format!("满足放大条件（{ratio:.2}× > {min_r:.1}×）"),
+                        ok_color,
                     )
                 } else {
-                    (
-                        format!("已加载着色器 · 等待放大（{ratio:.2}× ≤ {min_r:.1}×）"),
-                        false,
-                    )
+                    (format!("等待放大（{ratio:.2}× ≤ {min_r:.1}×）"), work_color)
                 }
             } else {
-                ("已加载着色器 · 待播放视频后判定缩放倍率".to_string(), false)
+                ("待播放后判定缩放倍率".to_string(), work_color)
             }
         }
     };
 
-    let pill = |id: &'static str, label: &'static str, active: bool| {
-        div()
-            .id(id)
-            .px_2()
-            .py(px(3.0))
-            .rounded(px(5.0))
-            .cursor_pointer()
-            .text_xs()
-            .text_color(if active { accent } else { text_secondary })
-            .when(active, |d| d.bg(selected_bg))
-            .child(label)
-    };
-
-    let upscalers = [
+    let mut up_row = div().flex().flex_wrap().gap_1();
+    for (id, label, preset) in [
         ("enh-up-none", "原生", UpscalerPreset::None),
         ("enh-up-a4km", "动画轻度", UpscalerPreset::AnimeLight),
         ("enh-up-a4kul", "动画高清", UpscalerPreset::AnimeHigh),
         ("enh-up-artcnn", "ArtCNN", UpscalerPreset::ArtCnn),
         ("enh-up-cunny", "CuNNy", UpscalerPreset::CuNny),
         ("enh-up-fsrcnnx", "FSRCNNX", UpscalerPreset::Fsrcnnx),
-    ];
-    let mut up_row = div().flex().flex_wrap().gap_1();
-    for (id, label, preset) in upscalers {
+    ] {
         let active = enh.upscaler == preset;
         let chosen = preset.clone();
         up_row = up_row.child(
-            pill(id, label, active).on_click(cx.listener(move |v, _, _, cx| {
+            text_pill(
+                id,
+                label,
+                active,
+                accent,
+                text_secondary,
+                selected_bg,
+                hover_bg,
+            )
+            .on_click(cx.listener(move |v, _, _, cx| {
                 v.dispatch_command(PlayerCommand::SetUpscaler(chosen.clone()), cx);
             })),
         );
     }
 
-    let interps = [
+    let mut int_row = div().flex().flex_wrap().gap_1();
+    for (id, label, preset) in [
         ("enh-int-off", "关闭", InterpolationPreset::Off),
         ("enh-int-film", "电影", InterpolationPreset::Film),
         ("enh-int-anime", "动画", InterpolationPreset::Anime),
         ("enh-int-lin", "柔和线性", InterpolationPreset::SmoothLinear),
-    ];
-    let mut int_row = div().flex().flex_wrap().gap_1();
-    for (id, label, preset) in interps {
+    ] {
         let active = enh.interpolation == preset;
-        int_row = int_row.child(pill(id, label, active).on_click(cx.listener(
-            move |v, _, _, cx| {
+        int_row = int_row.child(
+            text_pill(
+                id,
+                label,
+                active,
+                accent,
+                text_secondary,
+                selected_bg,
+                hover_bg,
+            )
+            .on_click(cx.listener(move |v, _, _, cx| {
                 v.dispatch_command(PlayerCommand::SetInterpolation(preset), cx);
-            },
-        )));
+            })),
+        );
     }
 
-    let hdrs = [
-        (
-            "enh-hdr-bt",
-            "自动 (auto)",
-            HdrToneMappingPreset::AutoBt2390,
-        ),
+    let mut hdr_row = div().flex().flex_wrap().gap_1();
+    for (id, label, preset) in [
+        ("enh-hdr-bt", "自动", HdrToneMappingPreset::AutoBt2390),
         ("enh-hdr-sp", "spline", HdrToneMappingPreset::Spline),
         ("enh-hdr-ha", "hable", HdrToneMappingPreset::Hable),
         ("enh-hdr-cl", "clip", HdrToneMappingPreset::Clip),
-    ];
-    let mut hdr_row = div().flex().flex_wrap().gap_1();
-    for (id, label, preset) in hdrs {
+    ] {
         let active = enh.hdr == preset;
-        hdr_row = hdr_row.child(pill(id, label, active).on_click(cx.listener(
-            move |v, _, _, cx| {
+        hdr_row = hdr_row.child(
+            text_pill(
+                id,
+                label,
+                active,
+                accent,
+                text_secondary,
+                selected_bg,
+                hover_bg,
+            )
+            .on_click(cx.listener(move |v, _, _, cx| {
                 v.dispatch_command(PlayerCommand::SetHdrToneMapping(preset), cx);
-            },
-        )));
+            })),
+        );
     }
 
-    let gpus = [
+    let mut gpu_row = div().flex().items_center().gap_1();
+    for (id, label, pref) in [
         ("enh-gpu-auto", "自动", GpuPreference::Auto),
         ("enh-gpu-dgpu", "独显", GpuPreference::Discrete),
         ("enh-gpu-igpu", "核显", GpuPreference::Integrated),
-    ];
-    let mut gpu_row = div().flex().items_center().gap_1();
-    for (id, label, pref) in gpus {
+    ] {
         let active = enh.gpu_preference == pref;
-        gpu_row = gpu_row.child(pill(id, label, active).on_click(cx.listener(
-            move |v, _, _, cx| {
+        gpu_row = gpu_row.child(
+            text_pill(
+                id,
+                label,
+                active,
+                accent,
+                text_secondary,
+                selected_bg,
+                hover_bg,
+            )
+            .on_click(cx.listener(move |v, _, _, cx| {
                 v.dispatch_command(PlayerCommand::SetGpuPreference(pref), cx);
-            },
-        )));
+            })),
+        );
     }
 
+    // Sidebar right-anchored: left = vp_w - 300; padding = 12; card padding = 10; label col = 40
+    let sidebar_left = vp_w - LayoutTokens::SIDEBAR_W;
+    let eq_origin_x = sidebar_left + 12.0 + 10.0 + 44.0;
+    let eq_track_w = (LayoutTokens::SIDEBAR_W - 24.0 - 20.0 - 44.0 - 32.0).max(80.0);
+    let b = enh.brightness;
+    let co = enh.contrast;
+    let sa = enh.saturation;
+    let ga = enh.gamma;
+
+    let eq_row = |id: &'static str,
+                  label: &'static str,
+                  val: i32,
+                  field: u8,
+                  cx: &mut Context<PlayerShellView>| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_xs()
+            .child(div().w(px(38.0)).text_color(text_secondary).child(label))
+            .child(anchored_slider(
+                id,
+                val as f32,
+                -50.0,
+                50.0,
+                eq_origin_x,
+                eq_track_w,
+                track_bg,
+                accent,
+                move |v, raw, cx| {
+                    let nv = raw.round() as i32;
+                    let cmd = match field {
+                        0 => PlayerCommand::SetColorEq(nv, co, sa, ga),
+                        1 => PlayerCommand::SetColorEq(b, nv, sa, ga),
+                        2 => PlayerCommand::SetColorEq(b, co, nv, ga),
+                        _ => PlayerCommand::SetColorEq(b, co, sa, nv),
+                    };
+                    v.dispatch_command(cmd, cx);
+                },
+                cx,
+            ))
+            .child(
+                div()
+                    .w(px(26.0))
+                    .text_color(text_primary)
+                    .child(format!("{val:+}")),
+            )
+    };
+
     let skip_summary = format!(
-        "片头：{} · 片尾：{}",
+        "片头 {} · 片尾 {}",
         enh.intro_end_secs
             .map(format_time_secs)
             .unwrap_or_else(|| "未设".into()),
@@ -925,62 +1246,72 @@ fn render_enhance_tab(
         .flex_col()
         .gap_2()
         .child(
-            div()
-                .text_xs()
-                .text_color(text_secondary)
-                .child("超分预设（2× 互斥防过载）"),
-        )
-        .child(up_row)
-        .child(
-            div()
-                .text_xs()
-                .text_color(if is_warn { warn_color } else { accent })
-                .child(scale_hint),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(text_secondary)
-                .child("插帧与帧同步（幂等元组）"),
-        )
-        .child(int_row)
-        .child(
-            div()
-                .text_xs()
-                .text_color(text_secondary)
-                .child("HDR 色调映射"),
-        )
-        .child(hdr_row)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_xs()
-                .text_color(text_secondary)
-                .child(format!(
-                    "调色 亮{} 对{} 饱{} 伽{}",
-                    enh.brightness, enh.contrast, enh.saturation, enh.gamma
-                ))
+            section_card(card_bg, border)
                 .child(
                     div()
-                        .id("enh-eq-reset")
-                        .cursor_pointer()
-                        .text_color(accent)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.dispatch_command(PlayerCommand::SetColorEq(0, 0, 0, 0), cx);
-                        }))
-                        .child("重置"),
+                        .text_xs()
+                        .text_color(text_primary)
+                        .child("超分预设（2× 互斥）"),
+                )
+                .child(up_row)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .text_color(text_secondary)
+                        .child(status_dot(dot_color))
+                        .child(scale_hint),
                 ),
         )
         .child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(border)
-                .flex()
-                .flex_col()
-                .gap_1()
+            section_card(card_bg, border)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(text_primary)
+                        .child("插帧与帧同步"),
+                )
+                .child(int_row)
+                .child(
+                    div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(border)
+                        .text_xs()
+                        .text_color(text_primary)
+                        .child("HDR 色调映射"),
+                )
+                .child(hdr_row),
+        )
+        .child(
+            section_card(card_bg, border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(div().text_color(text_primary).child("画面调色"))
+                        .child(
+                            div()
+                                .id("enh-eq-reset")
+                                .cursor_pointer()
+                                .text_color(accent)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.dispatch_command(PlayerCommand::SetColorEq(0, 0, 0, 0), cx);
+                                }))
+                                .child("重置"),
+                        ),
+                )
+                .child(eq_row("eq-bright", "亮度", b, 0, cx))
+                .child(eq_row("eq-contrast", "对比度", co, 1, cx))
+                .child(eq_row("eq-sat", "饱和度", sa, 2, cx))
+                .child(eq_row("eq-gamma", "伽马", ga, 3, cx)),
+        )
+        .child(
+            section_card(card_bg, border)
                 .child(
                     div()
                         .text_xs()
@@ -993,47 +1324,70 @@ fn render_enhance_tab(
                         .flex_wrap()
                         .gap_1()
                         .child(
-                            pill("enh-mark-intro", "设片头结束", false).on_click(cx.listener(
-                                |v, _, _, cx| {
-                                    v.dispatch_command(PlayerCommand::MarkIntroEnd, cx);
-                                },
-                            )),
+                            text_pill(
+                                "enh-mark-intro",
+                                "设片头结束",
+                                false,
+                                accent,
+                                text_secondary,
+                                selected_bg,
+                                hover_bg,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.dispatch_command(PlayerCommand::MarkIntroEnd, cx);
+                            })),
                         )
                         .child(
-                            pill("enh-mark-outro", "设片尾开始", false).on_click(cx.listener(
-                                |v, _, _, cx| {
-                                    v.dispatch_command(PlayerCommand::MarkOutroStart, cx);
-                                },
-                            )),
+                            text_pill(
+                                "enh-mark-outro",
+                                "设片尾开始",
+                                false,
+                                accent,
+                                text_secondary,
+                                selected_bg,
+                                hover_bg,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.dispatch_command(PlayerCommand::MarkOutroStart, cx);
+                            })),
                         )
-                        .child(pill("enh-clear-skip", "清除", false).on_click(cx.listener(
-                            |v, _, _, cx| {
+                        .child(
+                            text_pill(
+                                "enh-clear-skip",
+                                "清除",
+                                false,
+                                accent,
+                                text_secondary,
+                                selected_bg,
+                                hover_bg,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
                                 v.dispatch_command(PlayerCommand::ClearSkipMarkers, cx);
-                            },
-                        )))
+                            })),
+                        )
                         .child(
-                            pill(
+                            text_pill(
                                 "enh-auto-skip",
-                                if enh.auto_skip {
-                                    "☑ 自动跳过"
-                                } else {
-                                    "☐ 自动跳过"
-                                },
+                                "自动跳过",
                                 enh.auto_skip,
+                                accent,
+                                text_secondary,
+                                selected_bg,
+                                hover_bg,
                             )
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.dispatch_command(PlayerCommand::ToggleAutoSkip, cx);
                             })),
                         )
                         .child(
-                            pill(
+                            text_pill(
                                 "enh-remember-video",
-                                if enh.remember_per_video_prefs {
-                                    "☑ 记住单视频轨道/跳过"
-                                } else {
-                                    "☐ 记住单视频轨道/跳过"
-                                },
+                                "记住单视频偏好",
                                 enh.remember_per_video_prefs,
+                                accent,
+                                text_secondary,
+                                selected_bg,
+                                hover_bg,
                             )
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.dispatch_command(PlayerCommand::ToggleRememberPerVideo, cx);
@@ -1042,57 +1396,68 @@ fn render_enhance_tab(
                 ),
         )
         .when_some(enh.cross_adapter_warning.clone(), |col, msg| {
-            col.child(div().text_xs().text_color(warn_color).child(msg))
+            col.child(
+                section_card(card_bg, warn_color)
+                    .child(div().text_xs().text_color(warn_color).child(msg)),
+            )
         })
         .when_some(enh.config_warning.clone(), |col, msg| {
-            col.child(div().text_xs().text_color(warn_color).child(msg))
+            col.child(
+                section_card(card_bg, warn_color)
+                    .child(div().text_xs().text_color(warn_color).child(msg)),
+            )
         })
         .child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(border)
-                .flex()
-                .flex_col()
-                .gap_1()
+            section_card(card_bg, border)
                 .child(
                     div()
                         .id("enh-stats-toggle")
+                        .flex()
+                        .items_center()
+                        .justify_between()
                         .cursor_pointer()
                         .text_xs()
                         .text_color(text_primary)
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.toggle_stats_card(cx);
                         }))
-                        .child(if enh.stats_expanded {
-                            "▾ GPU 与渲染状态卡 (Ctrl+I)"
-                        } else {
-                            "▸ GPU 与渲染状态卡 (Ctrl+I)"
-                        }),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(svg_icon(IconKind::Info, 12.0, accent))
+                                .child("GPU 与渲染状态卡 (Ctrl+I)"),
+                        )
+                        .child(svg_icon(
+                            if enh.stats_expanded {
+                                IconKind::ChevronDown
+                            } else {
+                                IconKind::ChevronRight
+                            },
+                            12.0,
+                            text_secondary,
+                        )),
                 )
                 .when(enh.stats_expanded, |card| {
                     let snap = view.snapshot();
                     card.child(
                         div()
-                            .p_2()
-                            .rounded(px(6.0))
-                            .bg(rgba(0x0000_0030))
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap(px(3.0))
                             .text_xs()
                             .text_color(text_secondary)
+                            .child(format!("GPU：{}", view.adapter_name()))
+                            .child(format!("LUID：{}", enh.adapter_luid))
                             .child(format!(
-                                "GPU：{} ({})",
-                                view.adapter_name(),
-                                enh.adapter_luid
-                            ))
-                            .child(format!(
-                                "硬解：{} · 帧率：{:.1} · 掉帧：{} · 延迟：{}",
+                                "硬解：{} · 帧率：{:.1}",
                                 snap.hwdec.as_deref().unwrap_or("none"),
                                 enh.est_vf_fps.unwrap_or(0.0),
-                                enh.frame_drops,
-                                enh.vo_delayed
+                            ))
+                            .child(format!(
+                                "掉帧：{} · 延迟：{}",
+                                enh.frame_drops, enh.vo_delayed
                             ))
                             .child("GPU 偏好（重启生效）：")
                             .child(gpu_row)

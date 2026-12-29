@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 pub const HOLD_SPEED_THRESHOLD: Duration = Duration::from_millis(260);
 pub const HOLD_TEMP_SPEED: f64 = 2.0;
+pub const SINGLE_CLICK_PAUSE_DELAY: Duration = Duration::from_millis(220);
 pub const HUD_AUTO_HIDE_DELAY: Duration = Duration::from_millis(2500);
 pub const DEFAULT_SEEK_STEP_SECS: f64 = 5.0;
 pub const MIN_SPEED: f64 = 0.25;
@@ -157,6 +158,39 @@ impl HoldSpeedController {
     }
 }
 
+/// PotPlayer-style single-click vs double-click disambiguator for the video canvas.
+/// Uses epoch tokens with a dedicated one-shot timer (zero short-interval polling).
+#[derive(Debug, Default)]
+pub struct ClickDisambiguator {
+    pending_epoch: Option<u64>,
+    next_epoch: u64,
+}
+
+impl ClickDisambiguator {
+    /// Schedules a pending single-click play/pause toggle and returns its epoch token.
+    pub fn schedule_single(&mut self) -> u64 {
+        self.next_epoch = self.next_epoch.wrapping_add(1);
+        let epoch = self.next_epoch;
+        self.pending_epoch = Some(epoch);
+        epoch
+    }
+
+    /// Cancels any pending single-click toggle (e.g. on double-click, overlay dismiss, or blur).
+    pub fn cancel(&mut self) {
+        self.pending_epoch = None;
+    }
+
+    /// Consumes the pending single-click only if `epoch` is still active.
+    pub fn fire_if_matching(&mut self, epoch: u64) -> bool {
+        if self.pending_epoch == Some(epoch) {
+            self.pending_epoch = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Tracks pointer/keyboard activity for 2.5s HUD auto-hide in fullscreen / window-fill modes.
 #[derive(Debug)]
 pub struct HudAutoHide {
@@ -252,5 +286,22 @@ mod tests {
         assert!(hide.is_hud_visible(t_after, true, false, true));
         assert!(hide.is_hud_visible(t0 + Duration::from_secs(1), true, false, false));
         assert!(!hide.is_hud_visible(t_after, true, false, false));
+    }
+
+    #[test]
+    fn click_disambiguator_cancels_on_double_click_or_blur() {
+        let mut cd = ClickDisambiguator::default();
+        let e1 = cd.schedule_single();
+        assert!(cd.fire_if_matching(e1));
+        assert!(!cd.fire_if_matching(e1));
+
+        let e2 = cd.schedule_single();
+        cd.cancel();
+        assert!(!cd.fire_if_matching(e2));
+
+        let e3 = cd.schedule_single();
+        let e4 = cd.schedule_single();
+        assert!(!cd.fire_if_matching(e3));
+        assert!(cd.fire_if_matching(e4));
     }
 }

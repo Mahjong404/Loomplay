@@ -18,7 +18,7 @@ use loom_mpv::dxgi::{adapter_for_hwnd, create_factory, select_adapter};
 use loom_mpv::engine::{MpvEngine, MpvEngineConfig};
 use loom_mpv::window_win32::monitor_refresh_hz;
 use loom_player_core::presets::{GpuPreference, InterpolationPreset, UpscalerPreset};
-use loom_player_core::settings::{Settings, ThemePreference};
+use loom_player_core::settings::{ControlBarStyle, MaterialStyle, Settings, ThemePreference};
 use loom_player_core::view_state::ViewState;
 use loom_player_ui::shell::{
     OnCommandFn, OnRequestThumbnailFn, OnVideoResizeFn, PlayerShellConfig, PlayerShellView,
@@ -33,7 +33,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use verify::{VerifyConfig, run_phase3_coexistence, run_verification};
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Graphics::Dwm::{
+    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
+};
 use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -62,6 +67,8 @@ struct LaunchArgs {
     verify_switches: u32,
     verify_out: Option<PathBuf>,
     verify_phase3: bool,
+    material_override: Option<MaterialStyle>,
+    bar_override: Option<ControlBarStyle>,
 }
 
 impl LaunchArgs {
@@ -86,6 +93,8 @@ impl LaunchArgs {
             verify_switches: 0,
             verify_out: None,
             verify_phase3: false,
+            material_override: None,
+            bar_override: None,
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -159,6 +168,23 @@ impl LaunchArgs {
                     }
                 }
                 "--out" => args.verify_out = it.next().map(PathBuf::from),
+                "--material" => {
+                    if let Some(val) = it.next() {
+                        args.material_override = Some(match val.to_ascii_lowercase().as_str() {
+                            "glass" => MaterialStyle::Glass,
+                            "mica" => MaterialStyle::Mica,
+                            _ => MaterialStyle::Acrylic,
+                        });
+                    }
+                }
+                "--bar" => {
+                    if let Some(val) = it.next() {
+                        args.bar_override = Some(match val.to_ascii_lowercase().as_str() {
+                            "capsule" => ControlBarStyle::Capsule,
+                            _ => ControlBarStyle::Classic,
+                        });
+                    }
+                }
                 other if !other.starts_with("--") && args.media_path.is_none() => {
                     args.media_path = Some(PathBuf::from(other));
                 }
@@ -239,6 +265,36 @@ unsafe extern "system" fn crash_handler(info: *const EXCEPTION_POINTERS) -> i32 
     }
 }
 
+fn apply_window_chrome(hwnd_raw: isize, material: MaterialStyle, fullscreen: bool) {
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    let corner: DWM_WINDOW_CORNER_PREFERENCE = if fullscreen {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_ROUND
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+    }
+    let backdrop = match material {
+        MaterialStyle::Acrylic => DWM_SYSTEMBACKDROP_TYPE(3), // DWMSBT_TRANSIENTWINDOW
+        MaterialStyle::Mica => DWMSBT_MAINWINDOW,
+        MaterialStyle::Glass => DWM_SYSTEMBACKDROP_TYPE(1), // DWMSBT_NONE (legacy Blurred handles blur)
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const _ as *const _,
+            std::mem::size_of_val(&backdrop) as u32,
+        );
+    }
+}
+
 fn main() -> Result<()> {
     unsafe {
         SetUnhandledExceptionFilter(Some(crash_handler));
@@ -277,6 +333,13 @@ fn main() -> Result<()> {
     let adapter_luid = (adapter_info.luid_low, adapter_info.luid_high);
     let adapter_luid_hex = adapter_info.luid_hex();
 
+    let effective_material = args.material_override.unwrap_or(settings.material_style);
+    let effective_bar = args.bar_override.unwrap_or(settings.control_bar_style);
+    let init_bg_appearance = match effective_material {
+        MaterialStyle::Acrylic | MaterialStyle::Mica => WindowBackgroundAppearance::MicaBackdrop,
+        MaterialStyle::Glass => WindowBackgroundAppearance::Blurred,
+    };
+
     app.run(move |cx: &mut App| {
         let initial_bounds = Bounds::centered(None, size(px(1280.0), px(720.0)), cx);
         let win_bounds = if args.fullscreen {
@@ -289,7 +352,7 @@ fn main() -> Result<()> {
             WindowOptions {
                 window_bounds: Some(win_bounds),
                 window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
+                window_background: init_bg_appearance,
                 titlebar: Some(TitlebarOptions {
                     title: Some(media_title.clone().into()),
                     appears_transparent: true,
@@ -303,6 +366,7 @@ fn main() -> Result<()> {
                     RawWindowHandle::Win32(h) => h.hwnd.get(),
                     _ => panic!("expected Win32 HWND"),
                 };
+                apply_window_chrome(hwnd_raw, effective_material, args.fullscreen);
                 let (consumer_dev, _consumer_ctx, initial_device_gen) =
                     video_layer::get_window_device(hwnd_raw)
                         .or_else(|| video_layer::any_window_device().map(|(_, d, c, g)| (d, c, g)))
@@ -341,6 +405,9 @@ fn main() -> Result<()> {
                     ThemePreference::Dark => ThemeMode::Dark,
                     ThemePreference::Light => ThemeMode::Light,
                 };
+                let background_opacity = settings.background_opacity;
+                let screenshot_enabled = settings.screenshot_enabled;
+                let left_click_pause = settings.left_click_pause;
                 let double_click_fullscreen = settings.double_click_fullscreen;
                 let reduced_motion = settings.reduced_motion;
 
@@ -423,6 +490,9 @@ fn main() -> Result<()> {
                 let engine_cmd = engine.clone();
                 let ctrl_cmd = ctrl.clone();
                 let on_command: OnCommandFn = Arc::new(move |cmd| {
+                    if let loom_player_ui::shell::PlayerCommand::SetMaterialStyle(mat) = &cmd {
+                        apply_window_chrome(hwnd_raw, *mat, false);
+                    }
                     dispatch_controller_command(&ctrl_cmd, &engine_cmd, hwnd_raw, cmd);
                 });
 
@@ -465,7 +535,12 @@ fn main() -> Result<()> {
                                 ..Default::default()
                             },
                             theme_mode: initial_theme,
+                            material_style: effective_material,
+                            background_opacity,
+                            control_bar_style: effective_bar,
                             blur_enabled: args.blur_enabled,
+                            screenshot_enabled,
+                            left_click_pause,
                             double_click_fullscreen,
                             reduced_motion,
                             initial_toast,

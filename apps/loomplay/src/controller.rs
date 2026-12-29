@@ -758,6 +758,9 @@ pub fn dispatch_controller_command(
         }
         PlayerCommand::Screenshot => {
             let c = ctrl.lock().unwrap();
+            if !c.settings.screenshot_enabled {
+                return;
+            }
             let shots = c.data_root.join("screenshots");
             let _ = std::fs::create_dir_all(&shots);
             let ts_ms = PlayerController::now_epoch_ms();
@@ -953,6 +956,46 @@ pub fn dispatch_controller_command(
                 ThemeMode::Light => ThemePreference::Light,
             };
             c.persist_settings();
+        }
+        PlayerCommand::SetMaterialStyle(mat) => {
+            let mut c = ctrl.lock().unwrap();
+            c.settings.material_style = mat;
+            c.settings.background_opacity = mat.default_opacity();
+            c.persist_settings();
+        }
+        PlayerCommand::SetBackgroundOpacity(val) => {
+            let mut c = ctrl.lock().unwrap();
+            c.settings.background_opacity =
+                loom_player_core::settings::clamp_background_opacity(val);
+            c.persist_settings();
+        }
+        PlayerCommand::SetControlBarStyle(style) => {
+            let mut c = ctrl.lock().unwrap();
+            c.settings.control_bar_style = style;
+            c.persist_settings();
+        }
+        PlayerCommand::SetLeftClickPause(enabled) => {
+            let mut c = ctrl.lock().unwrap();
+            c.settings.left_click_pause = enabled;
+            c.persist_settings();
+        }
+        PlayerCommand::SetDoubleClickFullscreen(enabled) => {
+            let mut c = ctrl.lock().unwrap();
+            c.settings.double_click_fullscreen = enabled;
+            c.persist_settings();
+        }
+        PlayerCommand::SetReducedMotion(enabled) => {
+            let mut c = ctrl.lock().unwrap();
+            c.settings.reduced_motion = enabled;
+            c.persist_settings();
+        }
+        PlayerCommand::SetScreenshotEnabled(enabled) => {
+            let mut c = ctrl.lock().unwrap();
+            c.settings.screenshot_enabled = enabled;
+            c.persist_settings();
+        }
+        PlayerCommand::Quit => {
+            ctrl.lock().unwrap().persist_current_episode(engine, None);
         }
     }
 }

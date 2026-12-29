@@ -1,8 +1,11 @@
-//! Client-drawn 40px top control bar with drag region, live status badges, theme toggle,
-//! drawer toggle, and native-feel Minimize / Maximize / Close window controls.
+//! Client-drawn 40px top control bar with drag region, title truncation protection,
+//! theme-adaptive badges, rounded monochrome SVG icons, settings gear, sidebar toggle,
+//! and native-feel Minimize / Maximize / Close window controls.
 
-use crate::shell::{PlayerCommand, PlayerShellView, TOP_BAR_HEIGHT_PX};
-use crate::tokens::{GlassTokens, ThemeMode, ThemeTokens};
+use crate::icons::{IconKind, svg_icon};
+use crate::shell::{PlayerCommand, PlayerShellView};
+use crate::tokens::{GlassTokens, LayoutTokens, RadiusTokens, ThemeMode, ThemeTokens};
+use crate::widgets::{badge, icon_button};
 use gpui::{
     Context, IntoElement, MouseButton, Window, WindowControlArea, div, prelude::*, px, rgba,
 };
@@ -31,59 +34,49 @@ pub fn render_top_bar(
     } else {
         rgba(theme.accent_primary)
     };
+    let chip_bg = if glass_hud {
+        rgba(GlassTokens::ACTIVE_BG)
+    } else {
+        rgba(theme.bg_chip)
+    };
+    let hover_bg = if glass_hud {
+        rgba(GlassTokens::HOVER_BG)
+    } else {
+        rgba(theme.bg_control_hover)
+    };
+    let active_bg = if glass_hud {
+        rgba(GlassTokens::ACTIVE_BG)
+    } else {
+        rgba(theme.accent_selected)
+    };
     let bar_bg = if glass_hud && view.blur_enabled() {
         rgba(0x0000_0000)
     } else if glass_hud {
-        rgba(0x1012_18CC)
+        let (bar, _, _, _) =
+            GlassTokens::material_spec(view.material_style(), view.background_opacity());
+        rgba(GlassTokens::rgba_u32(bar))
     } else {
-        rgba(theme.bg_window)
-    };
-    let hover_bg = if glass_hud {
-        rgba(0xFFFF_FF24)
-    } else {
-        rgba(theme.accent_selected)
+        rgba(ThemeTokens::chrome_bg(
+            view.theme_mode(),
+            view.material_style(),
+            view.background_opacity(),
+        ))
     };
     let border = rgba(theme.border_subtle);
     let snap = view.snapshot();
     let is_max = window.is_maximized();
     let is_mini = view.view_state().effective_mode() == EffectiveMode::MiniOnTop;
 
-    let mut badges = div().flex().items_center().gap_1();
-    if let Some(hwdec) = &snap.hwdec {
-        badges = badges.child(
-            div()
-                .px(px(6.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(rgba(0xFFFF_FF14))
-                .text_xs()
-                .text_color(accent)
-                .child(hwdec.to_ascii_uppercase()),
-        );
-    }
-    if let Some(hz) = snap.monitor_hz {
-        badges = badges.child(
-            div()
-                .px(px(6.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(rgba(0xFFFF_FF14))
-                .text_xs()
-                .text_color(text_secondary)
-                .child(format!("{hz:.0}Hz")),
-        );
-    }
-    if is_mini {
-        badges = badges.child(
-            div()
-                .px(px(6.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(rgba(0xFFFF_FF18))
-                .text_xs()
-                .text_color(accent)
-                .child("置顶小窗"),
-        );
+    let mut badges = div().flex().items_center().gap_1().flex_shrink_0();
+    if !is_mini {
+        if let Some(hwdec) = &snap.hwdec {
+            badges = badges.child(badge(hwdec.to_ascii_uppercase(), chip_bg, accent));
+        }
+        if let Some(hz) = snap.monitor_hz {
+            badges = badges.child(badge(format!("{hz:.0}Hz"), chip_bg, text_secondary));
+        }
+    } else {
+        badges = badges.child(badge("置顶小窗", chip_bg, accent));
     }
 
     div()
@@ -92,7 +85,7 @@ pub fn render_top_bar(
         .top_0()
         .left_0()
         .right_0()
-        .h(px(TOP_BAR_HEIGHT_PX))
+        .h(px(LayoutTokens::TOP_BAR_H))
         .bg(bar_bg)
         .when(!glass_hud, |d| d.border_b_1().border_color(border))
         .pl_4()
@@ -101,13 +94,22 @@ pub fn render_top_bar(
         .items_center()
         .gap_2()
         .text_color(text_primary)
-        // Title & hardware badges
+        // Title (truncation-safe) & compact status badges
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().text_sm().child(view.media_title().to_string()))
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .text_sm()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(view.media_title().to_string()),
+                )
                 .child(badges),
         )
         // Draggable free space (WindowControlArea::Drag) + double-click to maximize/restore
@@ -133,114 +135,129 @@ pub fn render_top_bar(
                 .flex()
                 .items_center()
                 .gap_1()
+                .flex_shrink_0()
                 .when(!is_mini, |row| {
                     row.child(
-                        div()
-                            .id("top-open-btn")
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(text_secondary)
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.dispatch_command(PlayerCommand::OpenVideoDialog, cx);
-                            }))
-                            .child("打开"),
+                        icon_button(
+                            "top-open-btn",
+                            IconKind::Folder,
+                            15.0,
+                            false,
+                            accent,
+                            text_secondary,
+                            hover_bg,
+                            active_bg,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.dispatch_command(PlayerCommand::OpenVideoDialog, cx);
+                        })),
                     )
-                })
-                .when(!sidebar_docked && !is_mini, |row| {
-                    row.child(
-                        div()
-                            .id("top-drawer-btn")
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(text_secondary)
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.toggle_drawer(cx);
-                            }))
-                            .child("抽屉"),
+                    .child(
+                        icon_button(
+                            "top-sidebar-btn",
+                            IconKind::Sidebar,
+                            15.0,
+                            sidebar_docked || view.view_state().drawer_open,
+                            accent,
+                            text_secondary,
+                            hover_bg,
+                            active_bg,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.toggle_sidebar(cx);
+                        })),
                     )
                 })
                 .child(
-                    div()
-                        .id("top-theme-btn")
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(text_secondary)
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.toggle_theme(cx);
-                        }))
-                        .child(match view.theme_mode() {
-                            ThemeMode::Dark => "暗",
-                            ThemeMode::Light => "亮",
-                        }),
+                    icon_button(
+                        "top-settings-btn",
+                        IconKind::Settings,
+                        15.0,
+                        view.settings_modal_open(),
+                        accent,
+                        text_secondary,
+                        hover_bg,
+                        active_bg,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.toggle_settings_modal(cx);
+                    })),
+                )
+                .child(
+                    icon_button(
+                        "top-theme-btn",
+                        match view.theme_mode() {
+                            ThemeMode::Dark => IconKind::ThemeDark,
+                            ThemeMode::Light => IconKind::ThemeLight,
+                        },
+                        15.0,
+                        false,
+                        accent,
+                        text_secondary,
+                        hover_bg,
+                        active_bg,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.toggle_theme(cx);
+                    })),
                 )
                 .child(
                     div()
                         .id("win-minimize-btn")
                         .w(px(34.0))
-                        .h(px(28.0))
-                        .rounded(px(6.0))
+                        .h(px(LayoutTokens::CONTROL_H))
+                        .rounded(px(RadiusTokens::MD))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .text_xs()
                         .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(|_, _, window, _| {
                             window.minimize_window();
                         }))
-                        .child("—"),
+                        .child(svg_icon(IconKind::Minimize, 14.0, text_primary)),
                 )
                 .child(
                     div()
                         .id("win-maximize-btn")
                         .w(px(34.0))
-                        .h(px(28.0))
-                        .rounded(px(6.0))
+                        .h(px(LayoutTokens::CONTROL_H))
+                        .rounded(px(RadiusTokens::MD))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .text_xs()
                         .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(|_, _, window, _| {
                             window.zoom_window();
                         }))
-                        .child(if is_max { "❐" } else { "□" }),
+                        .child(svg_icon(
+                            if is_max {
+                                IconKind::Restore
+                            } else {
+                                IconKind::Maximize
+                            },
+                            12.0,
+                            text_primary,
+                        )),
                 )
                 .child(
                     div()
                         .id("win-close-btn")
                         .w(px(34.0))
-                        .h(px(28.0))
-                        .rounded(px(6.0))
+                        .h(px(LayoutTokens::CONTROL_H))
+                        .rounded(px(RadiusTokens::MD))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .text_sm()
-                        .hover(|s| s.bg(rgba(0xD938_48FF)).text_color(rgba(0xFFFF_FFFF)))
+                        .hover(move |s| {
+                            s.bg(rgba(theme.danger_hover)).text_color(rgba(0xFFFF_FFFF))
+                        })
                         .on_click(cx.listener(|_, _, window, _| {
                             window.remove_window();
                         }))
-                        .child("×"),
+                        .child(svg_icon(IconKind::Close, 14.0, text_primary)),
                 ),
         )
 }
