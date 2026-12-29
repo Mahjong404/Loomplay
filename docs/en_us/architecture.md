@@ -22,10 +22,10 @@ Loomplay is the native desktop media player in the LoomFamily product matrix. Th
 
 | Member / Module | GPUI Allowed | Responsibilities |
 | --- | --- | --- |
-| `crates/loom-player-core` | **Forbidden (INV-01)** | Pure domain logic: orthogonal view state machine, unified `Esc` stack, playback / hold-2x / HUD auto-hide, natural-order playlist scanning & file classification, active-window `osd-overlay` danmaku scheduler, mutually exclusive upscaler & idempotent interpolation presets, atomic & safe `settings.toml` / `history.json` persistence |
+| `crates/loom-player-core` | **Forbidden (INV-01)** | Pure domain logic: 3-mode view state machine & unified `Esc` stack, playback / hold-2x / `220ms` single-click disambiguator / HUD auto-hide, natural-order playlist scanning & file classification, active-window `osd-overlay` danmaku scheduler, mutually exclusive upscaler & idempotent interpolation presets, atomic & safe `settings.toml` / `history.json` persistence |
 | `crates/loom-mpv` | **Forbidden (INV-01)** | Dynamic `libmpv-2.dll` FFI, DXGI adapter/monitor LUID selection, raw COM vtable strict `AcquireSync`, 3-slot mailbox state machine, `Condvar` render thread & `Device Lost` recovery, single-worker bounded-LRU thumbnail service, Win32 native dialogs / refresh rate / mini always-on-top |
 | `vendor-gpui/gpui_renderer_d3d11` | GPUI Renderer | Minimal patch over `ely-gpui-pre` (`src/video_layer.rs` + hooks): D3D11 video underlay, on-demand 4-pass Dual-Kawase blur, GPU timestamp queries, `Device Lost` generation counter, post-`Present()` callback |
-| `crates/loom-player-ui` | Pure GPUI 0.3.0 | Visual tokens (`ThemeTokens` / `GlassTokens` / `MotionTokens`), 40px client top bar, seek timeline with drag-to-seek & hover thumbnail preview, bottom controls & popovers, Playlist / Danmaku / Enhance sidebars |
+| `crates/loom-player-ui` | Pure GPUI 0.3.0 | Visual tokens (`ThemeTokens` / `GlassTokens` / `LayoutTokens` / `MotionTokens`), rounded inline monochrome SVG icons (`icons.rs`), reusable primitives & sliders (`widgets.rs`), 40px top bar, unified Classic/Capsule bottom bar & popovers, mpv-style hierarchical context menu (`context_menu.rs`), Settings modal (`settings_modal.rs`), Playlist / Danmaku / Enhance sidebars |
 | `apps/loomplay` | Entrypoint | Windows x64 single-window desktop host, `PlayerController` orchestration, and automated gate verifier (`verify.rs`) |
 
 Both CI and `scripts/loomplay-msvc.ps1` run `cargo tree --quiet --prefix none --locked -p <crate>` to enforce that neither `loom-player-core` nor `loom-mpv` pulls any `gpui*` dependency (INV-01).
@@ -76,19 +76,23 @@ During continuous window dragging, the render thread coalesces queued `Resize` c
 - `mpv_render_context_report_swap()` runs strictly after `swap_chain.Present()` returns via `video_layer::notify_presented()`;
 - `MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME = 12` switches by sync mode: `1` for default `video-sync=audio` (with audio enabled) per `mpv/render.h`, and `0` for `display-resample` interpolation presets.
 
-## 4. `video_layer` & On-Demand Dual-Kawase Glass Blur
+## 4. `video_layer`, Dual-Layer Materials & On-Demand Dual-Kawase Blur
 
 After drawing the crisp video quad in `vendor-gpui/gpui_renderer_d3d11/src/video_layer.rs`, the 4-pass Dual-Kawase pyramid (`full → 1/2 → 1/4 → 1/8 → 1/4`) and `ps_glass` composite execute only when `blur_rects` is non-empty:
 
-- When the HUD auto-hides (`2.5s`) or in Standard mode with no floating drawer, `blur_rects` is empty and blur GPU cost is strictly `0`;
+- **Dual-Layer Materials (`Acrylic` default; `Glass` / `Mica` selectable)**:
+  - Outer window chrome & docked sidebar: Windows 11 native `DWMWCP_ROUND` (`8px`, `DWMWCP_DONOTROUND` in fullscreen) paired with `DWMSBT_TRANSIENTWINDOW` (Acrylic), `Blurred` (Glass), or `DWMSBT_MAINWINDOW` (Mica), switchable live at runtime with adjustable `0.40–0.98` opacity;
+  - Over-video HUD & all visible secondary overlays (top bar, fullscreen/capsule bottom bar, drawer, hierarchical context menu, Settings modal, control popovers, skip capsule, hover thumbnail preview, OSD toast): all registered in `blur_rects` with `material_params` driving Acrylic (saturation + micro-grain + luminosity mix + subtle top sheen), Glass baseline, or Mica shading;
+- Default opacities (`Acrylic 0.76`, `Glass 0.76`, `Mica 0.80`) are unit-tested to meet WCAG AA (`>= 4.5:1`) on both pure black and pure white video frames;
+- When the HUD auto-hides (`2.5s`), `blur_rects` is strictly empty and blur GPU cost is `0`;
 - GPU timing uses a 4-slot ring of `D3D11_QUERY_TIMESTAMP_DISJOINT` + `D3D11_QUERY_TIMESTAMP` queries polled via raw COM vtable `GetData`, retiring a slot only when all three queries return strict `S_OK (0)`.
 
 ## 5. Single-Page UI Shell & `PlayerController`
 
 - **Decoupled Boundary**: `crates/loom-player-ui` has zero dependency on `loom-mpv`; it receives immutable state snapshots (`state.rs`) and emits user actions via `PlayerCommand` callbacks to `apps/loomplay/src/controller.rs`.
-- **Orthogonal `ViewState`**: Independently models base layout (Standard / Wide), Window-Fill, Fullscreen, Mini Always-on-Top, and sidebar/drawer tabs alongside a unified `Esc` unwind stack.
+- **3-Mode Standalone `ViewState`**: Streamlined to `Standard` (with single `sidebar_collapsed` toggle replacing separate Wide / Window-Fill modes), `MiniOnTop`, and `Fullscreen`, paired with a unified `Esc` unwind stack (`TextInput → SettingsModal → ContextMenu → Popover → OverlayDrawer → Fullscreen → MiniOnTop`).
 - **Low-Overhead Sync**: Directory scans cache episode `path_hash` and companion subtitle/danmaku badges once (zero per-tick disk stat); the danmaku timeline shares `Arc<Vec<(f64, String)>>`; the sync loop ticks at `33ms` only while playing with active danmaku, otherwise `200–250ms`, and `PlayerShellView::sync_ui_state` calls `cx.notify()` only when visible state diffs.
-- **Transient Interaction Safety**: Hold-`→` `2.0x` uses an independent one-shot `265ms` timer and cancels cleanly via `observe_window_activation` / `on_blur` (`HoldSpeedController::cancel()`), which also ends any active drag-to-seek.
+- **Transient Interaction Safety**: Left-click play/pause (`ClickDisambiguator`, one-shot `220ms` timer, dismiss-overlay priority, zero flash on double-click) and hold-`→` `2.0x` (one-shot `265ms` timer) both cancel cleanly via `observe_window_activation` / `on_blur`, which also ends any active drag-to-seek.
 - **Single-Worker Async Thumbnails**: `ThumbnailService` runs one worker thread with `Condvar` coalescing to the latest `2s` bucket (honoring the `60ms` debounce), spawns `ffmpeg` with `CREATE_NO_WINDOW (0x08000000)`, and pushes completed PNGs over `async_channel` to update stationary hover previews immediately.
 
 ## 6. Conflict-Free Danmaku & Dual Subtitles

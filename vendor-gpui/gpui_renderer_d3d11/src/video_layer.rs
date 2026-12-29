@@ -65,6 +65,11 @@ pub struct GlassBlurRect {
     pub tint: [f32; 4],
     /// Border highlight color `[r, g, b, a]`.
     pub border: [f32; 4],
+    /// `[saturation, grain_strength, luminosity_mix, mode]` where:
+    /// - `mode == 0.0`: Glass (Dual-Kawase + tint baseline)
+    /// - `mode == 1.0`: Acrylic (saturation boost + micro-noise + luminosity blend)
+    /// - `mode == 2.0`: Mica (soft desaturate + calm tint)
+    pub material_params: [f32; 4],
 }
 
 /// Consumer-side frame acquisition hook supplied by the host (e.g. 3-slot mailbox).
@@ -318,6 +323,7 @@ struct BlitParams {
     _pad: [f32; 2],
     tint: [f32; 4],
     border: [f32; 4],
+    material_params: [f32; 4],
 }
 
 const VIDEO_HLSL: &str = r#"
@@ -331,6 +337,7 @@ cbuffer Params : register(b0) {
     float2 _pad;
     float4 tint;
     float4 border;
+    float4 material_params;
 };
 
 Texture2D src_tex : register(t0);
@@ -402,7 +409,13 @@ float4 ps_kawase_up(VSOut i) : SV_Target {
     return float4(sum.rgb / 12.0, 1.0);
 }
 
-// Real-time frosted glass sampled from blurred video texture using video-relative UV
+// Real-time frosted glass / Fluent Acrylic / Mica sampled from blurred video texture
+float hash12(float2 p) {
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
 float4 ps_glass(VSOut i) : SV_Target {
     float2 half_s = rect.zw * 0.5;
     float d = sd_round_box(i.px - (rect.xy + half_s), half_s, radius);
@@ -411,10 +424,32 @@ float4 ps_glass(VSOut i) : SV_Target {
 
     float2 vuv = saturate((i.px - video_rect.xy) / max(video_rect.zw, float2(1.0, 1.0)));
     float3 blurred = src_tex.Sample(lin_samp, vuv).rgb;
-    float3 tinted = lerp(blurred, tint.rgb, tint.a);
+
+    float sat = material_params.x;
+    float grain = material_params.y;
+    float lum_mix = material_params.z;
+    float mode = material_params.w;
+
+    float3 base = blurred;
+    if (mode > 0.5) {
+        float luma = dot(blurred, float3(0.2126, 0.7152, 0.0722));
+        float3 saturated = lerp(float3(luma, luma, luma), blurred, sat);
+        // Subtle luminosity leveling inspired by Windows Fluent Acrylic / Mica.
+        float3 lum_layer = lerp(saturated, float3(luma, luma, luma) * 0.55 + tint.rgb * 0.45, lum_mix);
+        base = saturate(lum_layer);
+    }
+
+    float3 tinted = lerp(base, tint.rgb, tint.a);
+
+    if (grain > 0.0001) {
+        float n = (hash12(floor(i.px)) - 0.5) * grain;
+        tinted = saturate(tinted + n);
+    }
 
     float edge = saturate(1.0 - abs(d + 0.5));
-    float3 final_rgb = lerp(tinted, border.rgb, edge * border.a);
+    // Subtle top-edge specular sheen on Acrylic panels.
+    float top_boost = (mode > 0.5 && mode < 1.5) ? saturate(1.0 - (i.px.y - rect.y) / 14.0) * 0.08 : 0.0;
+    float3 final_rgb = lerp(tinted + top_boost, border.rgb, edge * border.a);
     return float4(final_rgb * outer, outer);
 }
 "#;
@@ -767,6 +802,7 @@ impl VideoLayerPass {
                     _pad: [0.0; 2],
                     tint: [0.0; 4],
                     border: [0.0; 4],
+                    material_params: [1.0, 0.0, 0.0, 0.0],
                 },
             )?;
             ctx.PSSetShader(&self.ps_video, None);
@@ -847,6 +883,7 @@ impl VideoLayerPass {
                             _pad: [0.0; 2],
                             tint: [0.0; 4],
                             border: [0.0; 4],
+                            material_params: [1.0, 0.0, 0.0, 0.0],
                         },
                     )?;
                     ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
@@ -885,6 +922,7 @@ impl VideoLayerPass {
                             _pad: [0.0; 2],
                             tint: g.tint,
                             border: g.border,
+                            material_params: g.material_params,
                         },
                     )?;
                     ctx.Draw(4, 0);

@@ -22,10 +22,10 @@ Loomplay 是 LoomFamily 产品矩阵中的原生桌面媒体播放器，当前�
 
 | 成员 / 模块 | 允许依赖 GPUI | 职责边界 |
 | --- | --- | --- |
-| `crates/loom-player-core` | **禁止（INV-01）** | 纯领域逻辑：正交视图状态机、统一 `Esc` 消费栈、播控与长按倍速/HUD 自动隐藏、同目录自然序选集分类、活动窗口 `osd-overlay` 弹幕调度器、互斥超分与幂等插帧预设、`settings.toml` / `history.json` 原子与安全持久化 |
+| `crates/loom-player-core` | **禁止（INV-01）** | 纯领域逻辑：3 态视图状态机与统一 `Esc` 消费栈、播控 / 长按倍速 / `220ms` 左键防抖 / HUD 自动隐藏、同目录自然序选集分类、活动窗口 `osd-overlay` 弹幕调度器、互斥超分与幂等插帧预设、`settings.toml` / `history.json` 原子与安全持久化 |
 | `crates/loom-mpv` | **禁止（INV-01）** | 动态 `libmpv-2.dll` FFI、DXGI 适配器与显示器 LUID 选卡、裸 COM vtable 严格 `AcquireSync`、3 槽 Mailbox 状态机、`Condvar` 渲染线程与 `Device Lost` 恢复、单工作线程有界 LRU 缩略图、Win32 原生对话框 / 刷新率 / 置顶小窗 |
 | `vendor-gpui/gpui_renderer_d3d11` | GPUI 渲染层 | 基于 `ely-gpui-pre` 的最小补丁（`src/video_layer.rs` + 少量钩子）：D3D11 视频矩形绘制、按需 4-Pass Dual-Kawase 毛玻璃、GPU Timestamp 查询、`Device Lost` 代际递增与 `Present` 后回调 |
-| `crates/loom-player-ui` | 纯 GPUI 0.3.0 | 视觉 Token（`ThemeTokens` / `GlassTokens` / `MotionTokens`）、40px 自绘顶栏、交互式进度条与拖动 Seek、悬停缩略图预览、底栏与双字幕/音轨/倍速/音量浮层、三大侧栏（选集 / 弹幕 / 增强） |
+| `crates/loom-player-ui` | 纯 GPUI 0.3.0 | 视觉 Token（`ThemeTokens` / `GlassTokens` / `LayoutTokens` / `MotionTokens`）、圆角单色 SVG 图标（`icons.rs`）、最小复用原子件与滑块（`widgets.rs`）、40px 顶栏、统一经典/胶囊底栏与浮层、mpv 风格分级右键菜单（`context_menu.rs`）、轻量设置弹窗（`settings_modal.rs`）、三大侧栏（选集 / 弹幕 / 增强） |
 | `apps/loomplay` | 装配入口 | Windows x64 单窗口应用入口、`PlayerController` 协调层与自动化门禁验证器（`verify.rs`） |
 
 CI 与本地 `scripts/loomplay-msvc.ps1` 通过 `cargo tree --quiet --prefix none --locked -p <crate>` 强制校验 `loom-player-core` 与 `loom-mpv` 依赖树中不出现任何 `gpui*` 包（INV-01）。
@@ -76,19 +76,23 @@ CI 与本地 `scripts/loomplay-msvc.ps1` 通过 `cargo tree --quiet --prefix non
 - `mpv_render_context_report_swap()` 严格在 `swap_chain.Present()` 返回后由 `video_layer::notify_presented()` 回调触发；
 - `MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME = 12` 按同步模式切换：默认 `video-sync=audio`（开启音频）传 `1` 遵循 `mpv/render.h` 同步契约，开启 `display-resample` 插帧预设时传 `0` 避免高刷阻塞。
 
-## 4. `video_layer` 与按需 Dual-Kawase 实时毛玻璃
+## 4. `video_layer`、双层材质与按需 Dual-Kawase 实时模糊
 
 `vendor-gpui/gpui_renderer_d3d11/src/video_layer.rs` 在 GPUI 主渲染目标绘制视频矩形后，仅当 `blur_rects` 非空时才执行 4-Pass Dual-Kawase 金字塔模糊（`原图 → 1/2 → 1/4 → 1/8 → 1/4`）与 `ps_glass` 圆角混合：
 
-- HUD 自动隐藏（2.5s 无交互）或标准模式无抽屉时，`blur_rects` 为空，模糊与混合 Pass 完全跳过（0 GPU 开销）；
+- **双层材质（默认 `Acrylic`，可选 `Glass` / `Mica`）**：
+  - 窗口外框与实色侧栏：Windows 11 原生 `DWMWCP_ROUND`（`8px`，全屏 `DWMWCP_DONOTROUND`）配合 `DWMSBT_TRANSIENTWINDOW`（亚克力）/ `Blurred`（毛玻璃）/ `DWMSBT_MAINWINDOW`（云母），支持运行期实时切换与 `0.40–0.98` 背景透明度调节；
+  - 视频上方 HUD 与全部可见二级浮层（顶栏、全屏/胶囊底栏、抽屉、右键分级菜单、设置弹窗、控制浮层、跳过胶囊、悬停缩略图卡、OSD Toast）：统一纳入 `blur_rects`，通过 `material_params` 在 `ps_glass` 内呈现亚克力（饱和度 + 微噪点 + 亮度混合 + 顶部微高光）/ 毛玻璃基线 / 云母质感；
+- 默认透明度（`Acrylic 0.76` / `Glass 0.76` / `Mica 0.80`）均经单测数学验证在纯黑/纯白视频底上满足 WCAG AA `>= 4.5:1`；
+- HUD 自动隐藏（2.5s 无交互）时 `blur_rects` 严格为空，模糊与混合 Pass 完全跳过（`0` GPU 开销）；
 - GPU 耗时统计采用 4 槽 `D3D11_QUERY_TIMESTAMP_DISJOINT` + `D3D11_QUERY_TIMESTAMP` 环形缓冲，通过裸 COM vtable 调用 `GetData` 并严格校验三项均返回 `S_OK (0)` 后才回收计时槽。
 
 ## 5. 单播放页 UI 外壳与 `PlayerController` 协作
 
 - **解耦边界**：`crates/loom-player-ui` 不依赖 `loom-mpv`，通过不可变快照结构体（`state.rs`）接收状态，通过 `PlayerCommand` 回调将用户意图派发给 `apps/loomplay/src/controller.rs`。
-- **正交视图状态机**：`ViewState` 将基础布局（Standard / Wide）、窗口铺满、真全屏、置顶小窗与抽屉/活跃标签解耦管理，配合统一 `Esc` 消费栈。
+- **3 态独立播放器视图状态机**：`ViewState` 收敛为 `Standard`（单一 `sidebar_collapsed` 控制侧栏收放，移除原独立宽屏/铺满拆分）、`MiniOnTop` 与 `Fullscreen`，配合统一 `Esc` 消费栈（`TextInput → SettingsModal → ContextMenu → Popover → OverlayDrawer → Fullscreen → MiniOnTop`）。
 - **低占用同步**：目录扫描阶段缓存剧集 `path_hash` 与伴生字幕/弹幕标记（零逐帧磁盘 stat）；弹幕时间轴通过 `Arc<Vec<(f64, String)>>` 共享；UI 同步任务仅在播放且有已启用的本地弹幕时以 33ms 驱动弹幕位置，其余场景以 200–250ms 轻量检查，且 `PlayerShellView::sync_ui_state` 仅在快照字段实际变化时才调用 `cx.notify()`。
-- **瞬态交互安全**：长按 `→` 临时 `2.0x` 由独立 `265ms` 单次定时器触发，并通过 `observe_window_activation` 与 `on_blur` 在窗口失焦时调用 `HoldSpeedController::cancel()` 恢复原速、同步结束进行中的拖动 Seek。
+- **瞬态交互安全**：视频左键单击播放/暂停（`ClickDisambiguator`，`220ms` 单次定时器消歧，关浮层/菜单优先且双击无闪断）与长按 `→` 临时 `2.0x`（`265ms` 单次定时器）均通过 `observe_window_activation` 与 `on_blur` 在窗口失焦时安全取消并结束进行中的拖动 Seek。
 - **单线程异步缩略图**：`ThumbnailService` 使用单一后台工作线程 + `Condvar` 合并最新 `2s` 分桶请求（等待剩余 `60ms` 防抖），Windows 进程标志设 `CREATE_NO_WINDOW (0x08000000)`，完成后经 `async_channel` 主动推送 UI 回填静止悬停卡片。
 
 ## 6. 无冲突本地弹幕与双字幕
